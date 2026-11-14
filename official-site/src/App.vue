@@ -64,14 +64,14 @@
     <main>
       <section id="top" class="hero section-wrap snap-page">
         <div class="hero-copy reveal">
-          <div class="eyebrow"><span class="status-dot"></span> v1.1.1 · 现在可用</div>
+          <div class="eyebrow"><span class="status-dot"></span> {{ stableVersion }} · 最新稳定版</div>
           <h1>文件应该抵达设备，<br /><em>而不是困在应用里。</em></h1>
           <p class="hero-lede">
             MyFolder 是为多设备而生的文件流转平台。一次选择，智能协商
             <strong>LAN、P2P 或 Server Relay</strong>，让文件沿着当前最合适的路径抵达。
           </p>
           <div class="hero-actions">
-            <a class="button" href="#download">下载 v1.1.1 <AppIcon name="download" /></a>
+            <a class="button" href="#download">查看版本与下载 <AppIcon name="download" /></a>
             <a class="button button-ghost" href="https://web.myfolder.com.cn">打开 Web 控制台 <AppIcon name="arrow" /></a>
           </div>
           <div class="hero-meta" aria-label="产品能力摘要">
@@ -92,7 +92,7 @@
             </div>
             <div class="file-row">
               <span class="file-type">ZIP</span>
-              <span><strong>project-v1.1.1.zip</strong><small>682 MB</small></span>
+              <span><strong>project-assets.zip</strong><small>682 MB</small></span>
             </div>
           </div>
 
@@ -144,7 +144,7 @@
             <p class="kicker">一套工具，连接所有设备</p>
             <h2>从“发送文件”到<br />完整的设备流转体验。</h2>
           </div>
-          <p>v1.1.1 将设备、传输、账号与 Web 管理整合进统一工作流。你只需要选择目标，路径交给 MyFolder。</p>
+          <p>MyFolder 将设备、传输、账号与 Web 管理整合进统一工作流。你只需要选择目标，路径交给 MyFolder。</p>
         </div>
 
         <div class="feature-grid">
@@ -252,9 +252,9 @@
         <div class="section-wrap download-layout">
           <div class="download-copy reveal">
             <span class="section-index">04 / GET MYFOLDER</span>
-            <p class="kicker">MyFolder v1.1.1</p>
+            <p class="kicker">MyFolder {{ stableVersion }} · 最新稳定版</p>
             <h2>让下一次文件传输，<br />少一步绕路。</h2>
-            <p>Windows 与 Linux 桌面端负责设备注册、文件发送和端到端传输；Web 控制台用于跨设备管理、文件浏览与传输追踪。</p>
+            <p>Web 控制台与服务端已运行 {{ stableVersion }}。Windows 和 Linux 桌面安装包独立发布，目前可下载 {{ desktopDownloadVersion }}。</p>
           </div>
 
           <div class="download-cards">
@@ -262,23 +262,23 @@
               <span class="download-platform"><AppIcon name="monitor" /> WINDOWS CLIENT</span>
               <h3>桌面客户端</h3>
               <p>Qt 6 桌面应用，支持右键菜单、Shell Extension、LAN / P2P / Relay 传输与桌面 OAuth 回调。</p>
-              <div class="download-card-meta"><span>v1.1.1</span><span>Windows 10 / 11</span></div>
-              <a class="button button-dark" href="https://github.com/SuoNam/MyFolder/releases/tag/v1.1.1" target="_blank" rel="noreferrer">下载 Windows 版本 <AppIcon name="download" /></a>
+              <div class="download-card-meta"><span>{{ desktopDownloadVersion }}</span><span>Windows 10 / 11</span></div>
+              <a class="button button-dark" :href="desktopReleaseUrl" target="_blank" rel="noreferrer">下载 Windows 版本 <AppIcon name="download" /></a>
             </article>
 
             <article class="download-card download-linux reveal reveal-delay-2 interactive-card" style="--card-index: 1" @pointermove="tiltCard" @pointerleave="resetCardTilt">
               <span class="download-platform"><AppIcon name="monitor" /> LINUX CLIENT</span>
               <h3>Linux 客户端</h3>
               <p>原生 DEB 安装包，支持 Ubuntu / Debian、LAN / P2P / Relay 传输、SHA-256 校验与断点恢复。</p>
-              <div class="download-card-meta"><span>v1.1.1</span><span>Debian / Ubuntu · amd64</span></div>
-              <a class="button button-outline-dark" href="https://github.com/SuoNam/MyFolder/releases/tag/v1.1.1" target="_blank" rel="noreferrer">下载 Linux DEB <AppIcon name="download" /></a>
+              <div class="download-card-meta"><span>{{ desktopDownloadVersion }}</span><span>Debian / Ubuntu · amd64</span></div>
+              <a class="button button-outline-dark" :href="desktopReleaseUrl" target="_blank" rel="noreferrer">下载 Linux DEB <AppIcon name="download" /></a>
             </article>
 
             <article class="download-card download-web reveal reveal-delay-3 interactive-card" style="--card-index: 2" @pointermove="tiltCard" @pointerleave="resetCardTilt">
               <span class="download-platform"><AppIcon name="devices" /> WEB CONSOLE</span>
               <h3>无需安装</h3>
               <p>在浏览器中登录账号，管理设备、文件、群组、传输任务、历史记录与 OAuth 绑定。</p>
-              <div class="download-card-meta"><span>在线使用</span><span>响应式界面</span></div>
+              <div class="download-card-meta"><span>{{ stableVersion }}</span><span>响应式界面</span></div>
               <a class="button button-outline-dark" href="https://web.myfolder.com.cn">打开 Web 控制台 <AppIcon name="arrow" /></a>
             </article>
           </div>
@@ -344,7 +344,7 @@
           <div><strong>开发</strong><a href="https://github.com/SuoNam/MyFolder">GitHub</a><a href="https://api.myfolder.com.cn/swagger-ui.html">API 文档</a><a href="https://github.com/SuoNam/MyFolder/issues">问题反馈</a></div>
         </div>
       </div>
-      <div class="section-wrap footer-bottom"><span>© {{ currentYear }} MyFolder</span><span>Current release · v1.1.1</span></div>
+      <div class="section-wrap footer-bottom"><span>© {{ currentYear }} MyFolder</span><span>最新稳定版 · {{ stableVersion }}</span></div>
     </footer>
   </div>
 </template>
@@ -365,6 +365,9 @@ const activeRouteIndex = ref(0)
 const activePageIndex = ref(0)
 const transferProgress = ref(18)
 const currentYear = new Date().getFullYear()
+const stableVersion = 'v1.1.2'
+const desktopDownloadVersion = 'v1.1.1'
+const desktopReleaseUrl = `https://github.com/SuoNam/MyFolder/releases/tag/${desktopDownloadVersion}`
 const localRelease = 'https://github.com/SuoNam/MyFolder-Local/releases/download/v1.5.0-1'
 const localPlatforms = [
   { name: 'Ubuntu 22.04', suite: 'ubuntu22.04' },

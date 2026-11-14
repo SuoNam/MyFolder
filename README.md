@@ -2,7 +2,8 @@
 
 **MyFolder 是面向个人多设备环境的文件管理与设备间文件流转平台。** 通过桌面客户端、Web 控制台和中心服务，用户可以管理自己的设备与文件，并在 LAN、P2P 和服务器中转通道之间自动选择合适的传输路径。
 
-> 当前 Server / Web 部署基线：**v1.1.2**；桌面安装包与自动更新通道独立发布。
+> 最新稳定版：**v1.1.2**（Server / Web，已上线）。
+> Windows / Linux 桌面安装包独立发布，目前公开下载仍是 [v1.1.1](https://github.com/SuoNam/MyFolder/releases/tag/v1.1.1)。
 > 官方网站：<https://myfolder.com.cn>
 
 ## 在线服务
@@ -23,9 +24,9 @@
 
 本地版独立发布，当前安装包版本为 `v1.5.0-1`；各系统和架构的选择及安装方法见独立仓库 README。
 
-## v1.1.1 功能概览
+## v1.1.2 稳定版功能概览
 
-Server / Web v1.1.2 增加桌面更新清单 API、更新状态展示及移动端布局。详见 [v1.1.2 Web 更新说明](docs/WEB_v1.1.2_MOBILE.md)。此更新不表示桌面 v1.1.2 安装包已经发布。
+在 v1.1.1 功能的基础上，Server / Web v1.1.2 新增桌面更新清单 API、更新状态展示及移动端布局。详见 [v1.1.2 Web 更新说明](docs/WEB_v1.1.2_MOBILE.md)。
 
 ### 多设备与文件传输
 
@@ -100,7 +101,7 @@ v1.1.1 对账号体系进行了完整升级，包含：
     └── RELEASE_NOTES_v1.1.1.md
 ```
 
-Web 目录是与 v1.1.1 官方部署对应的静态构建结果，不包含 `node_modules` 或前端开发缓存。
+Web 目录是与 v1.1.2 官方部署对应的静态构建结果，不包含 `node_modules` 或前端开发缓存。
 
 ## 技术栈
 
@@ -210,7 +211,7 @@ cd server
 构建产物名称为：
 
 ```text
-MyFolder_Sever-1.1.1.jar
+MyFolder_Sever-1.1.2.jar
 ```
 
 项目内部历史命名使用了 `Sever`，因此 Maven artifact 和 Java 包名继续保留该拼写；面向用户的文档统一称为 Server。
