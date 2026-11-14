@@ -64,14 +64,14 @@
     <main>
       <section id="top" class="hero section-wrap snap-page">
         <div class="hero-copy reveal">
-          <div class="eyebrow"><span class="status-dot"></span> {{ stableVersion }} · 最新稳定版</div>
+          <div class="eyebrow"><span class="status-dot"></span> 跨设备文件传输</div>
           <h1>文件应该抵达设备，<br /><em>而不是困在应用里。</em></h1>
           <p class="hero-lede">
             MyFolder 是为多设备而生的文件流转平台。一次选择，智能协商
             <strong>LAN、P2P 或 Server Relay</strong>，让文件沿着当前最合适的路径抵达。
           </p>
           <div class="hero-actions">
-            <a class="button" href="#download">查看版本与下载 <AppIcon name="download" /></a>
+            <a class="button" href="#download">下载桌面客户端 <AppIcon name="download" /></a>
             <a class="button button-ghost" href="https://web.myfolder.com.cn">打开 Web 控制台 <AppIcon name="arrow" /></a>
           </div>
           <div class="hero-meta" aria-label="产品能力摘要">
@@ -252,9 +252,9 @@
         <div class="section-wrap download-layout">
           <div class="download-copy reveal">
             <span class="section-index">04 / GET MYFOLDER</span>
-            <p class="kicker">MyFolder {{ stableVersion }} · 最新稳定版</p>
+            <p class="kicker">桌面客户端与 Web 控制台</p>
             <h2>让下一次文件传输，<br />少一步绕路。</h2>
-            <p>Web 控制台与服务端已运行 {{ stableVersion }}。Windows 和 Linux 桌面安装包独立发布，目前可下载 {{ desktopDownloadVersion }}。</p>
+            <p>下载 Windows 或 Linux 客户端，在设备间直接传输文件。也可以在浏览器中打开 Web 控制台，管理文件、设备和群组。</p>
           </div>
 
           <div class="download-cards">
@@ -278,7 +278,7 @@
               <span class="download-platform"><AppIcon name="devices" /> WEB CONSOLE</span>
               <h3>无需安装</h3>
               <p>在浏览器中登录账号，管理设备、文件、群组、传输任务、历史记录与 OAuth 绑定。</p>
-              <div class="download-card-meta"><span>{{ stableVersion }}</span><span>响应式界面</span></div>
+              <div class="download-card-meta"><span>在线使用</span><span>响应式界面</span></div>
               <a class="button button-outline-dark" href="https://web.myfolder.com.cn">打开 Web 控制台 <AppIcon name="arrow" /></a>
             </article>
           </div>
@@ -344,7 +344,7 @@
           <div><strong>开发</strong><a href="https://github.com/SuoNam/MyFolder">GitHub</a><a href="https://api.myfolder.com.cn/swagger-ui.html">API 文档</a><a href="https://github.com/SuoNam/MyFolder/issues">问题反馈</a></div>
         </div>
       </div>
-      <div class="section-wrap footer-bottom"><span>© {{ currentYear }} MyFolder</span><span>最新稳定版 · {{ stableVersion }}</span></div>
+      <div class="section-wrap footer-bottom"><span>© {{ currentYear }} MyFolder</span></div>
     </footer>
   </div>
 </template>
@@ -365,7 +365,6 @@ const activeRouteIndex = ref(0)
 const activePageIndex = ref(0)
 const transferProgress = ref(18)
 const currentYear = new Date().getFullYear()
-const stableVersion = 'v1.1.2'
 const desktopDownloadVersion = 'v1.1.1'
 const desktopReleaseUrl = `https://github.com/SuoNam/MyFolder/releases/tag/${desktopDownloadVersion}`
 const localRelease = 'https://github.com/SuoNam/MyFolder-Local/releases/download/v1.5.0-1'
