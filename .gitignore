@@ -25,6 +25,15 @@
 **/Makefile
 **/*.user
 
+# Desktop client build, packaging and test output
+/Client/*.deb
+/Client/deb-inspect-*/
+/Client/MyFolder/dist/
+/Client/MyFolder/forward-debug.txt
+/Client/MyFolder/forward-test.txt
+/Client/MyFolder/lan-test-results.txt
+/Client/MyFolder/test-result*.txt
+
 # Editors and operating systems
 .idea/
 .vscode/

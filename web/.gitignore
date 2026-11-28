@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.test-artifacts/
+.env.local
+.env.*.local
