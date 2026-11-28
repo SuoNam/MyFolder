@@ -1,0 +1,4 @@
+# Direct dependencies; a resolved platform lock is generated after verification.
+langgraph==1.2.24
+httpx==0.28.1
+pydantic==2.13.4

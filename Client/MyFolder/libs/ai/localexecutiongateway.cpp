@@ -1,0 +1,506 @@
+#include "localexecutiongateway.h"
+#include "../perception/scopedscanner.h"
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <QUuid>
+#include <QtEndian>
+#include <utility>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <winver.h>
+#endif
+
+namespace {
+bool within(QString path, QString root) {
+    path = QDir::cleanPath(QDir::fromNativeSeparators(path)); root = QDir::cleanPath(QDir::fromNativeSeparators(root));
+#ifdef Q_OS_WIN
+    path = path.toCaseFolded(); root = root.toCaseFolded();
+#endif
+    return path == root || path.startsWith(root.endsWith('/') ? root : root + '/');
+}
+bool samePath(const QString &a, const QString &b) {
+    return !a.isEmpty() && !b.isEmpty() && within(a, b) && within(b, a);
+}
+bool sensitive(const QString &path) {
+    const auto info = QFileInfo(path); const auto name = info.fileName().toLower();
+    if (name.startsWith('.') || name == "credentials" || name.contains("password") || name.contains("access_token") || name == "ipc-session.secret") return true;
+    if (QStringList{"pem", "key", "p12", "pfx", "kdbx", "sqlite", "db", "secret", "bin"}.contains(info.suffix().toLower())) return true;
+    const auto segments = QDir::fromNativeSeparators(path).toLower().split('/');
+    for (const auto &segment : segments) if (QStringList{".ssh", ".aws", ".azure", ".gnupg", ".codex", "credentials", "user data"}.contains(segment)) return true;
+    return false;
+}
+bool localPath(const QString &path) {
+    const auto p = QDir::fromNativeSeparators(path);
+    if (!QDir::isAbsolutePath(p) || p.startsWith("//") || p.startsWith(":/") || p.size() > 2048) return false;
+#ifdef Q_OS_WIN
+    if (p.size() < 3 || p[1] != ':' || p[2] != '/' || p.mid(2).contains(':')) return false;
+    const auto drive = QDir::toNativeSeparators(p.left(3));
+    return GetDriveTypeW(reinterpret_cast<LPCWSTR>(drive.utf16())) == DRIVE_FIXED;
+#else
+    return true;
+#endif
+}
+#ifdef Q_OS_WIN
+enum class PeKind { Invalid, Console, Other };
+PeKind peKind(QFile &file) {
+    if (!file.seek(0)) return PeKind::Invalid;
+    const auto dos = file.read(64);
+    if (dos.size() != 64 || !dos.startsWith("MZ")) return PeKind::Invalid;
+    const auto offset = qFromLittleEndian<quint32>(dos.constData() + 0x3c);
+    if (offset < 64 || !file.seek(offset)) return PeKind::Invalid;
+    const auto header = file.read(94);
+    if (header.size() != 94 || header.first(4) != QByteArray("PE\0\0", 4)
+        || qFromLittleEndian<quint16>(header.constData() + 20) < 70) return PeKind::Invalid;
+    const auto flags = qFromLittleEndian<quint16>(header.constData() + 22);
+    const auto magic = qFromLittleEndian<quint16>(header.constData() + 24);
+    if (!(flags & 0x0002) || (magic != 0x10b && magic != 0x20b)) return PeKind::Invalid;
+    return !(flags & 0x2000) && qFromLittleEndian<quint16>(header.constData() + 92) == 3 ? PeKind::Console : PeKind::Other;
+}
+#endif
+}
+LocalExecutionGateway::LocalExecutionGateway(AgentRuntime *runtime, QObject *parent) : QObject(parent), m_runtime(runtime) {
+    connect(runtime, &AgentRuntime::localToolEvent, this, [this](const QString &id, const QJsonObject &event) {
+        if (!m_tasks.contains(id)) return;
+        const auto task = m_tasks.value(id); const auto state = event.value("state").toString();
+        if (state == "WAITING_APPROVAL") {
+            m_approval.insert("taskId", id); m_approval.insert("tool", task.tool); emit statusChanged(status()); return;
+        }
+        if (!QStringList{"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "REJECTED"}.contains(state)) return;
+        m_tasks.remove(id); if (m_approval.value("taskId").toString() == id) m_approval = {};
+        if (task.jobId == m_jobId && !m_cancelling) complete(task, event);
+        emit statusChanged(status());
+    });
+}
+bool LocalExecutionGateway::begin(const QString &jobId, const QJsonObject &software, const QString &root,
+                                  bool allowExecution, QString *error, bool metadataOnly, bool healthProbe, bool softwareResearch) {
+    auto reject = [&](const QString &message) { if (error) *error = message; return false; };
+    if (busy()) return reject(tr("上一任务的执行工具尚未停止"));
+    if (jobId.isEmpty() || software.value("presence").toString() == "MISSING") return reject(tr("软件记录缺失或任务无效，请重新发现"));
+    if (healthProbe && (m_runtime->authorityOsExecutor() != "USER" || m_runtime->authorityActivationState() != "ACTIVE"))
+        return reject(tr("自动运行检测仅在普通用户会话可执行"));
+    if (softwareResearch && (!metadataOnly || healthProbe || allowExecution)) return reject(tr("联网软件探索只允许本机只读检查"));
+    const bool rootOptional = healthProbe || softwareResearch;
+    if ((!rootOptional || !root.isEmpty()) && (!QDir::isAbsolutePath(root) || root.size() > 2048 || ScopedScanner::isLinkedPath(root))) return reject(tr("探索目录必须是非链接的绝对目录"));
+    const QFileInfo info(root); const auto canonical = info.canonicalFilePath();
+    if ((!rootOptional || !root.isEmpty()) && (canonical.isEmpty() || !info.isDir() || sensitive(canonical))) return reject(tr("探索目录不可用或属于敏感区域"));
+#ifdef Q_OS_WIN
+    if (QDir::fromNativeSeparators(canonical).startsWith("//")) return reject(tr("不允许把网络共享作为本机探索目录"));
+#endif
+    m_root = root.isEmpty() ? QString() : QDir::cleanPath(QDir::fromNativeSeparators(canonical)); m_jobId = jobId;
+    m_entry = software.value("entryPath").toString();
+    if (!m_entry.isEmpty() && (!within(m_entry, m_root) || ScopedScanner::isLinkedPath(m_entry))) m_entry.clear();
+    m_healthFile = healthProbe ? QDir::fromNativeSeparators(software.value("entryPath").toString()) : QString();
+    m_hadInstallLocation = !software.value("installLocation").toString().trimmed().isEmpty();
+    m_metadataOnly = metadataOnly; m_allowExecution = allowExecution && !metadataOnly;
+    m_healthProbe = healthProbe; m_softwareResearch = softwareResearch; m_softwareName = software.value("name").toString();
+    m_launchBlocked = false;
+    if (healthProbe) {
+        const auto sourceKind = software.value("candidateKind").toString().toUpper();
+        if (QStringList{"PLUGIN", "EXTENSION", "GUI", "DESKTOP_APP", "PWA"}.contains(sourceKind)) m_launchBlocked = true;
+#ifdef Q_OS_WIN
+        if (localPath(m_healthFile) && !sensitive(m_healthFile) && !ScopedScanner::isLinkedPath(m_healthFile)
+            && QFileInfo(m_healthFile).suffix().compare("exe", Qt::CaseInsensitive) == 0) {
+            QFile entry(m_healthFile);
+            if (entry.open(QIODevice::ReadOnly) && peKind(entry) == PeKind::Other) m_launchBlocked = true;
+        }
+#endif
+    }
+    m_cancelling = false; m_seenCorrelations.clear(); m_evidence = {}; m_toolCount = 0; m_approval = {};
+    emit statusChanged(status()); return true;
+}
+QString LocalExecutionGateway::resolve(const QString &relative, bool directory, QString *error, const QString &rootOverride) const {
+    if (relative.size() > 1024 || QDir::isAbsolutePath(relative) || relative.contains(QChar::Null) || relative.contains(':')) {
+        *error = tr("工具只接受探索目录内的相对路径"); return {};
+    }
+    const auto &root = rootOverride.isEmpty() ? m_root : rootOverride;
+    const auto path = QDir::cleanPath(QDir(root).filePath(relative.isEmpty() ? "." : relative));
+    const QFileInfo info(path); const auto canonical = info.canonicalFilePath();
+    if (root.isEmpty() || canonical.isEmpty() || !within(canonical, root) || ScopedScanner::isLinkedPath(path) || sensitive(path)
+            || (directory ? !info.isDir() : !info.isFile())) { *error = tr("路径不存在、越界、链接或属于敏感文件"); return {}; }
+    return canonical;
+}
+QString LocalExecutionGateway::evidenceRoot(const QString &scope) const {
+    if (scope.isEmpty() || scope == "software") return m_root;
+#ifdef Q_OS_WIN
+    const auto windows = qEnvironmentVariable("SystemRoot");
+    auto programFiles = qEnvironmentVariable("ProgramW6432", qEnvironmentVariable("ProgramFiles"));
+    QString root;
+    if (scope == "program_files") root = programFiles;
+    if (scope == "program_files_x86") root = qEnvironmentVariable("ProgramFiles(x86)", programFiles);
+    if (scope == "system_native" && localPath(windows)) root = QDir(windows).filePath("System32");
+    if (scope == "system_x86" && localPath(windows)) {
+        SYSTEM_INFO sys{};
+        GetNativeSystemInfo(&sys);
+        root = QDir(windows).filePath(sys.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL ? "System32" : "SysWOW64");
+    }
+    if (localPath(root) && !ScopedScanner::isLinkedPath(root) && QFileInfo(root).isDir())
+        return QFileInfo(root).canonicalFilePath();
+#endif
+    return {};
+}
+QString LocalExecutionGateway::researchRoot(const QString &scope) const {
+    if (scope == "software") return m_root;
+#ifdef Q_OS_WIN
+    if (scope == "program_files" || scope == "program_files_x86") return evidenceRoot(scope);
+#elif defined(Q_OS_LINUX)
+    const QHash<QString, QString> roots{{"opt", "/opt"}, {"usr_bin", "/usr/bin"}, {"usr_local_bin", "/usr/local/bin"},
+        {"usr_share", "/usr/share"}, {"usr_lib", "/usr/lib"}};
+    const auto home = roots.value(scope);
+    if (!home.isEmpty() && !ScopedScanner::isLinkedPath(home) && QFileInfo(home).isDir())
+        return QFileInfo(home).canonicalFilePath();
+#endif
+    return {};
+}
+QJsonArray LocalExecutionGateway::researchScopes() const {
+    QJsonArray scopes;
+    for (const auto &scope : {"software", "program_files", "program_files_x86", "opt", "usr_bin", "usr_local_bin", "usr_share", "usr_lib"})
+        if (!researchRoot(scope).isEmpty()) scopes.append(QString::fromLatin1(scope));
+    return scopes;
+}
+QJsonObject LocalExecutionGateway::inspectHealthFile(const QString &path, bool registered) const {
+    if (!localPath(path) || sensitive(path) || ScopedScanner::isLinkedPath(path)) return {};
+    const QFileInfo info(path);
+    QString state = "MISSING";
+    if (info.exists()) {
+        QFile file(path);
+        state = "UNREADABLE";
+        if (info.isFile() && file.open(QIODevice::ReadOnly)) {
+            state = file.read(1).size() == 1 ? "PRESENT" : "EMPTY";
+#ifdef Q_OS_WIN
+            if (state == "PRESENT" && QStringList{"exe", "dll"}.contains(info.suffix().toLower()) && peKind(file) == PeKind::Invalid)
+                state = "INVALID_HEADER";
+#endif
+        }
+    }
+    QJsonObject fact{{"name", info.fileName()}, {"state", state}, {"registered", registered}};
+#ifdef Q_OS_WIN
+    if (state == "PRESENT" && QStringList{"exe", "dll"}.contains(info.suffix().toLower())) {
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly)) {
+            const auto header = file.read(64);
+            if (header.size() == 64 && file.seek(qFromLittleEndian<quint32>(header.constData() + 0x3c) + quint64(4))) {
+                const auto machine = file.read(2);
+                if (machine.size() == 2) {
+                    const auto value = qFromLittleEndian<quint16>(machine.constData());
+                    if (value == IMAGE_FILE_MACHINE_I386) fact.insert("architecture", "x86");
+                    if (value == IMAGE_FILE_MACHINE_AMD64) fact.insert("architecture", "x64");
+                    if (value == IMAGE_FILE_MACHINE_ARM64) fact.insert("architecture", "arm64");
+                }
+            }
+        }
+        const auto native = QDir::toNativeSeparators(path).toStdWString();
+        DWORD unused = 0;
+        const auto bytes = GetFileVersionInfoSizeW(native.c_str(), &unused);
+        if (bytes && bytes <= 1024 * 1024) {
+            QByteArray buffer(bytes, '\0'); void *raw = nullptr; UINT count = 0;
+            if (GetFileVersionInfoW(native.c_str(), 0, bytes, buffer.data()) &&
+                VerQueryValueW(buffer.data(), L"\\", &raw, &count) && raw && count >= sizeof(VS_FIXEDFILEINFO)) {
+                const auto &value = *static_cast<const VS_FIXEDFILEINFO *>(raw);
+                if (value.dwSignature == 0xFEEF04BD)
+                    fact.insert("fileVersion", QString("%1.%2.%3.%4").arg(HIWORD(value.dwFileVersionMS)).arg(LOWORD(value.dwFileVersionMS))
+                        .arg(HIWORD(value.dwFileVersionLS)).arg(LOWORD(value.dwFileVersionLS)));
+            }
+        }
+    }
+#endif
+    return fact;
+}
+QJsonObject LocalExecutionGateway::evidence() const {
+    auto facts = m_evidence;
+    if (!m_healthProbe || m_cancelling) return facts;
+    // These are local, deterministic facts. The AI cannot nominate an arbitrary full path.
+    const auto file = inspectHealthFile(m_healthFile, true);
+    const auto reason = !file.isEmpty() ? "HEALTH_FILES_CHECKED"
+        : !m_healthFile.isEmpty() ? "HEALTH_FILE_BLOCKED"
+        : !m_root.isEmpty() ? "HEALTH_NO_KEY_FILES"
+        : m_hadInstallLocation ? "HEALTH_DIRECTORY_UNAVAILABLE" : "HEALTH_NO_RECORDED_PATH";
+    facts.insert("registered-file-facts", QJsonObject{{"tool", "check_files"}, {"code", reason},
+        {"data", QJsonObject{{"files", file.isEmpty() ? QJsonArray{} : QJsonArray{file}}}}});
+    return facts;
+}
+void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correlationId, const QJsonObject &request) {
+    if (jobId != m_jobId || m_jobId.isEmpty() || m_cancelling) return;
+    if (correlationId.isEmpty() || correlationId.size() > 128 || m_seenCorrelations.contains(correlationId) || !m_tasks.isEmpty()) {
+        emit toolResult(jobId, correlationId, {{"ok", false}, {"code", "TOOL_PROTOCOL_REJECTED"}, {"message", tr("重复或并发的工具请求被拒绝")}}); return;
+    }
+    m_seenCorrelations.insert(correlationId);
+    Task task{jobId, correlationId, QString("e%1").arg(++m_toolCount), request.value("tool").toString()};
+    task.request = request;
+    auto reject = [&](const QString &code, const QString &message) { complete(task, {{"state", "FAILED"}, {"code", code}, {"message", message}}); };
+    if ((!m_healthProbe && m_toolCount > 16) || request.size() > 3 || !request.value("arguments").isObject() || !request.value("reason").isString()
+            || request.value("reason").toString().size() > 1024) { reject("TOOL_REQUEST_INVALID", tr("工具参数或预算无效")); return; }
+    for (auto it = request.begin(); it != request.end(); ++it) if (!QStringList{"tool", "arguments", "reason"}.contains(it.key())) { reject("TOOL_REQUEST_INVALID", tr("工具请求包含未知字段")); return; }
+    const auto arguments = request.value("arguments").toObject();
+    if (m_metadataOnly && task.tool != "list_files" && !(m_softwareResearch && task.tool == "check_files")) {
+        reject("AUTOMATIC_METADATA_ONLY", tr("自动探索只读取目录元数据；请通过 list_files 观察内部结构，不读取正文或执行程序")); return;
+    }
+    if (m_healthProbe && task.tool == "check_files") {
+        if (!arguments.value("paths").isArray() || arguments.size() != (arguments.contains("scope") ? 2 : 1)
+            || (arguments.contains("scope") && !arguments.value("scope").isString())) {
+            reject("TOOL_REQUEST_INVALID", tr("文件检查需要相对路径数组")); return;
+        }
+        auto paths = arguments.value("paths").toArray();
+        if (paths.size() > 12) { reject("TOOL_REQUEST_INVALID", tr("每次最多检查 12 个关键文件")); return; }
+        auto scope = arguments.value("scope").toString("software");
+        QString listedDirectory;
+        if (!arguments.contains("scope") && m_root.isEmpty() && !paths.isEmpty()) {
+            // Shorthand CHECK follows the latest successful shared listing only when
+            // there is no private software root. Explicit scopes are never changed.
+            for (int i = m_toolCount - 1; i > 0; --i) {
+                const auto prior = m_evidence.value(QString("e%1").arg(i)).toObject();
+                if (prior.value("tool").toString() != "list_files" || !prior.value("ok").toBool()) continue;
+                const auto args = prior.value("request").toObject().value("arguments").toObject();
+                const auto priorScope = args.value("scope").toString("software");
+                if (priorScope == "software" || evidenceRoot(priorScope).isEmpty()) continue;
+                scope = priorScope;
+                listedDirectory = QDir::cleanPath(QDir::fromNativeSeparators(args.value("relativePath").toString()));
+                break;
+            }
+        }
+        const auto root = evidenceRoot(scope);
+        if (root.isEmpty()) {
+            if (scope != "software") { reject("HEALTH_SCOPE_UNAVAILABLE", tr("当前系统没有这个只读证据范围")); return; }
+            const auto registered = inspectHealthFile(m_healthFile, true);
+            if (registered.isEmpty()) {
+                reject(!m_healthFile.isEmpty() ? "HEALTH_FILE_BLOCKED" : m_hadInstallLocation ? "HEALTH_DIRECTORY_UNAVAILABLE" : "HEALTH_NO_RECORDED_PATH",
+                    tr("没有可安全检查的软件目录或已登记文件")); return;
+            }
+            complete(task, {{"state", "SUCCEEDED"}, {"code", "HEALTH_FILES_CHECKED"},
+                {"data", QJsonObject{{"files", QJsonArray{registered}}}}});
+            return;
+        }
+        if (paths.isEmpty() && scope == "software" && !m_entry.isEmpty()) paths.append(QDir(root).relativeFilePath(m_entry));
+        QSet<QString> observedFiles;
+        const auto evidencePathKey = [](const QString &path) {
+            const auto key = QDir::cleanPath(QDir::fromNativeSeparators(path));
+#ifdef Q_OS_WIN
+            return key.toCaseFolded();
+#else
+            return key;
+#endif
+        };
+        for (const auto &prior : std::as_const(m_evidence)) {
+            const auto event = prior.toObject();
+            if (event.value("tool").toString() != "list_files" || !event.value("ok").toBool()) continue;
+            const auto args = event.value("request").toObject().value("arguments").toObject();
+            if (args.value("scope").toString("software") != scope) continue;
+            const auto dir = QDir(root).filePath(args.value("relativePath").toString());
+            for (const auto &value : event.value("data").toObject().value("entries").toArray()) {
+                const auto entry = value.toObject();
+                const auto name = entry.value("name").toString();
+                if (entry.value("type").toString() == "FILE" && !name.isEmpty())
+                    observedFiles.insert(evidencePathKey(QDir(dir).filePath(name)));
+            }
+        }
+        QJsonArray resolvedPaths;
+        QJsonArray results;
+        for (const auto &item : paths) {
+            auto relative = QDir::fromNativeSeparators(item.toString());
+            if (relative.isEmpty() || relative.size() > 1024 || QDir::isAbsolutePath(relative)
+                || relative.contains(QChar::Null) || relative.contains(':')) continue;
+            if (!listedDirectory.isEmpty()) {
+                const auto listedRoot = QDir(root).filePath(listedDirectory);
+                if (!within(QDir(root).filePath(relative), listedRoot)) relative = QDir(listedDirectory).filePath(relative);
+                if (!within(QDir(root).filePath(relative), listedRoot)) continue;
+            }
+            const auto candidate = QDir::cleanPath(QDir(root).filePath(relative));
+            if (!within(candidate, root)) continue;
+            auto observation = inspectHealthFile(candidate, samePath(candidate, m_healthFile));
+            if (observation.isEmpty()) continue;
+            observation.insert("relativePath", QDir::cleanPath(relative));
+            observation.insert("previouslyObserved", observedFiles.contains(evidencePathKey(candidate)));
+            results.append(observation); resolvedPaths.append(QDir::cleanPath(relative));
+        }
+        if (!listedDirectory.isEmpty())
+            task.request.insert("arguments", QJsonObject{{"scope", scope}, {"paths", resolvedPaths}});
+        complete(task, {{"state", "SUCCEEDED"}, {"code", "HEALTH_FILES_CHECKED"}, {"data", QJsonObject{{"files", results}}}});
+        return;
+    }
+    if (m_softwareResearch && task.tool == "check_files") {
+        const auto paths = arguments.value("paths").toArray();
+        if (!arguments.value("paths").isArray() || paths.isEmpty() || paths.size() > 12
+            || arguments.size() != (arguments.contains("scope") ? 2 : 1)
+            || (arguments.contains("scope") && !arguments.value("scope").isString())) {
+            reject("TOOL_REQUEST_INVALID", tr("请提供最多 12 个相对文件路径")); return;
+        }
+        const auto scope = arguments.value("scope").toString("software");
+        const auto root = researchRoot(scope);
+        if (root.isEmpty()) { reject("RESEARCH_SCOPE_UNAVAILABLE", tr("这个目录范围在本机不可用")); return; }
+        QJsonArray files, verified;
+        for (const auto &value : paths) {
+            if (!value.isString()) continue;
+            const auto relative = QDir::fromNativeSeparators(value.toString());
+            if (relative.isEmpty() || relative.split('/').contains("..")) continue;
+            QString error;
+            const auto resolved = resolve(relative, false, &error, root);
+            const auto name = QDir::cleanPath(relative);
+            const auto present = !resolved.isEmpty() && localPath(resolved);
+            if (name.size() <= 1024 && !QDir::isAbsolutePath(name) && !name.contains(':'))
+                files.append(QJsonObject{{"relativePath", name}, {"state", present ? "PRESENT" : "NOT_VERIFIED"}});
+            if (present) verified.append(resolved);
+        }
+        complete(task, {{"state", "SUCCEEDED"}, {"code", "RESEARCH_FILES_CHECKED"},
+            {"data", QJsonObject{{"scope", scope}, {"files", files}}}, {"localVerifiedPaths", verified}});
+        return;
+    }
+    const bool fileTool = task.tool == "list_files" || task.tool == "read_text";
+    const bool programTool = task.tool == "run_entry" || task.tool == "run_program";
+    if (m_healthProbe && task.tool != "list_files" && task.tool != "run_program") {
+        reject("HEALTH_TOOL_DENIED", tr("运行检测仅支持列软件目录和指定诊断程序")); return;
+    }
+    if (!fileTool && !programTool) { reject("TOOL_UNSUPPORTED", tr("此探索任务不支持该工具")); return; }
+    const QStringList allowed = fileTool ? (m_healthProbe || m_softwareResearch) ? QStringList{"relativePath", "scope"} : QStringList{"relativePath"}
+        : task.tool == "run_entry" ? QStringList{"arguments"} : QStringList{"relativeExecutable", "arguments"};
+    for (auto it = arguments.begin(); it != arguments.end(); ++it) if (!allowed.contains(it.key())) { reject("TOOL_REQUEST_INVALID", tr("工具参数包含未知字段")); return; }
+    QString capability, error; QJsonObject payload;
+    auto executionRoot = m_root;
+    if (fileTool) {
+        const auto scope = arguments.value("scope").toString("software");
+        if (m_healthProbe) executionRoot = evidenceRoot(scope);
+        if (m_softwareResearch) {
+            if (arguments.contains("scope") && !arguments.value("scope").isString()) {
+                reject("TOOL_REQUEST_INVALID", tr("目录范围必须是文本")); return;
+            }
+            executionRoot = researchRoot(scope);
+        }
+        if (executionRoot.isEmpty()) { reject(scope == "software" ? "NO_SOFTWARE_ROOT" : "HEALTH_SCOPE_UNAVAILABLE", tr("没有可列出的对应目录")); return; }
+        if (arguments.contains("relativePath") && !arguments.value("relativePath").isString()) { reject("TOOL_REQUEST_INVALID", tr("相对路径必须是文本")); return; }
+        const auto relative = arguments.value("relativePath").toString();
+        if (task.tool == "read_text" && relative.isEmpty()) { reject("TOOL_REQUEST_INVALID", tr("读取文本需要指定文件")); return; }
+        if (scope != "software" && (relative.isEmpty() || QDir::cleanPath(relative) == ".")) {
+            reject("TOOL_PATH_DENIED", tr("请指定与该软件相关的共享子目录")); return;
+        }
+        const auto path = resolve(relative, task.tool == "list_files", &error, executionRoot);
+        if (path.isEmpty()) { reject("TOOL_PATH_DENIED", error); return; }
+        capability = task.tool == "list_files" ? "file.list" : "file.read";
+        payload = task.tool == "list_files" ? QJsonObject{{"path", path}, {"maxEntries", 128}} : QJsonObject{{"path", path}, {"maxBytes", 64 * 1024}, {"encoding", "AUTO"}};
+    } else {
+        if (!m_allowExecution) { reject("EXECUTION_NOT_GRANTED", tr("本次探索未获运行程序授权")); return; }
+        if (m_healthProbe && m_launchBlocked) {
+            reject("HEALTH_FILES_ONLY", tr("自动检测不启动桌面软件或插件")); return;
+        }
+        if (!arguments.value("arguments").isArray() || arguments.value("arguments").toArray().size() > 64) { reject("TOOL_REQUEST_INVALID", tr("程序参数必须是最多 64 项的字符串数组")); return; }
+        for (const auto &value : arguments.value("arguments").toArray()) if (!value.isString() || value.toString().size() > 2048 || value.toString().contains(QChar::Null)) { reject("TOOL_REQUEST_INVALID", tr("程序参数无效")); return; }
+        QString path;
+        if (task.tool == "run_entry") {
+            if (!m_entry.isEmpty() && within(m_entry, m_root)) path = resolve(QDir(m_root).relativeFilePath(m_entry), false, &error);
+        } else if (arguments.value("relativeExecutable").isString()) {
+            const auto executable = arguments.value("relativeExecutable").toString();
+            if (!m_root.isEmpty()) path = resolve(executable, false, &error);
+            if (m_healthProbe && path.isEmpty() && QRegularExpression("^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,79}$").match(executable).hasMatch()) {
+                const auto leaf = QFileInfo(executable).completeBaseName().toLower();
+                const auto product = m_softwareName.simplified().toLower();
+                if (product == leaf || product.startsWith(leaf + ' ') || product.startsWith(leaf + '-') || product.startsWith(leaf + '.')) {
+                    const auto found = QDir::fromNativeSeparators(QStandardPaths::findExecutable(executable));
+                    if (QDir::isAbsolutePath(found) && !found.startsWith("//") && !ScopedScanner::isLinkedPath(found) && !sensitive(found))
+                        path = found;
+                }
+            }
+        }
+        if (path.isEmpty()) { reject(m_healthProbe ? "HEALTH_PROGRAM_UNRESOLVED" : "PROGRAM_ENTRY_REQUIRED",
+            tr("无法在当前软件目录或可确认归属的 PATH 命令中找到所选程序")); return; }
+#ifdef Q_OS_WIN
+        if (QStringList{"cmd", "bat", "ps1"}.contains(QFileInfo(path).suffix().toLower())) { reject("PROGRAM_ENTRY_UNSUPPORTED", tr("请使用原生可执行文件或明确的解释器入口，不隐式拼接批处理/Shell 命令")); return; }
+#endif
+        if (m_healthProbe) {
+            const auto leaf = QFileInfo(path).completeBaseName().toLower();
+            // Keep system command dispatchers and installers outside of software health jobs.
+            // Outside these exclusions, the AI picks the executable and argv.
+            static const QRegularExpression excluded(
+                "^(cmd|command|powershell|pwsh|wscript|cscript|rundll32|regsvr32|mshta|msiexec|"
+                "sh|bash|dash|zsh|fish|ksh|busybox|sudo|doas|su|pkexec|runas|env|xargs|"
+                "setup|install|installer|uninstall|uninstaller|unins[0-9]+|update|updater)([._-].*)?$");
+            if (excluded.match(leaf).hasMatch()) {
+                reject("HEALTH_EXECUTABLE_DENIED", tr("软件验证不调用系统命令分发器、提权工具或安装卸载程序")); return;
+            }
+#ifdef Q_OS_WIN
+            if (!QStringList{"exe", "com"}.contains(QFileInfo(path).suffix().toLower())) {
+#else
+            if (!QFileInfo(path).isExecutable()) {
+#endif
+                reject("HEALTH_EXECUTABLE_FORMAT", tr("选中的文件不属于本机可直接执行的程序")); return;
+            }
+#ifdef Q_OS_WIN
+            QFile executable(path);
+            if (!executable.open(QIODevice::ReadOnly) || peKind(executable) != PeKind::Console) {
+                reject("HEALTH_GUI_EXECUTABLE", tr("无法确认为 Windows 控制台程序，只允许文件检查")); return;
+            }
+#endif
+        }
+        capability = m_healthProbe ? "process.probe" : "process.start"; payload = {{"program", path}, {"arguments", arguments.value("arguments")},
+            {"workingDirectory", m_root}, {"waitForExit", true}, {"timeoutMs", 30000}, {"maxOutputBytes", 64 * 1024}};
+        if (m_healthProbe) {
+            payload.insert("workingDirectory", QFileInfo(path).absolutePath());
+            payload.insert("timeoutMs", 10000);
+            payload.insert("maxOutputBytes", 8192);
+        }
+    }
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    task.taskId = id;
+    m_tasks.insert(id, task);
+    const auto roots = executionRoot.isEmpty() ? QStringList{} : QStringList{executionRoot};
+    if (!m_runtime->submitLocalTool(id, capability, payload, roots, jobId, 30000, false)) {
+        m_tasks.remove(id); reject("LOCAL_TOOL_REJECTED", tr("本地执行层拒绝了工具请求"));
+    }
+    emit statusChanged(status());
+}
+void LocalExecutionGateway::complete(const Task &task, const QJsonObject &event) {
+    auto data = event.value("data").toObject();
+    if (task.tool == "list_files") {
+        QJsonArray entries;
+        const auto scope = task.request.value("arguments").toObject().value("scope").toString("software");
+        const auto root = m_softwareResearch ? researchRoot(scope) : m_healthProbe ? evidenceRoot(scope) : m_root;
+        for (const auto &value : data.value("entries").toArray()) {
+            auto entry = value.toObject(); const auto path = entry.value("path").toString();
+            if (root.isEmpty() || entry.value("hidden").toBool() || entry.value("symbolicLink").toBool() || sensitive(path) || !within(path, root)) continue;
+            entry.remove("path"); entries.append(entry);
+        }
+        data.insert("entries", entries); data.insert("count", entries.size()); data.remove("path");
+    }
+    if (task.tool == "read_text") data.remove("path");
+    if (m_healthProbe && task.tool == "run_program") {
+        // Runtime stdout/stderr is untrusted and can contain machine paths or secrets;
+        // only status facts are sent to the model during availability detection.
+        data = QJsonObject{{"exitCode", data.value("exitCode")}, {"exitStatus", data.value("exitStatus")},
+            {"producedOutput", !data.value("stdout").toString().trimmed().isEmpty() || !data.value("stderr").toString().trimmed().isEmpty()}};
+    }
+    const bool binary = task.tool == "read_text" && (data.value("encoding").toString() == "BASE64" || data.value("content").toString().contains(QChar::ReplacementCharacter));
+    if (binary) data = {{"reason", "BINARY_OR_UNKNOWN_ENCODING"}};
+    const bool ok = event.value("state").toString() == "SUCCEEDED" && !binary;
+    QJsonObject result{{"ok", ok}, {"state", event.value("state")}, {"code", event.value("code")},
+        {"message", event.value("message")}, {"data", data}, {"evidenceId", task.evidenceId},
+        {"taskId", task.taskId}, {"tool", task.tool},
+        {"request", task.request},
+        {"actualOsExecutor", m_runtime->authorityOsExecutor()}, {"completedAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
+    if (m_healthProbe && task.tool == "run_program")
+        result.insert("message", ok ? tr("诊断程序正常退出") : tr("诊断程序未正常完成"));
+    if (QJsonDocument(result).toJson(QJsonDocument::Compact).size() > 160 * 1024)
+        result.insert("data", QJsonObject{{"truncated", true}, {"reason", "TOOL_RESULT_LIMIT"}});
+    if (binary) { result.insert("state", "FAILED"); result.insert("code", "TEXT_ENCODING_UNSUPPORTED"); result.insert("message", tr("该文件不是可确认的 UTF-8 文本，不发送二进制内容")); }
+    auto localProof = result;
+    if (m_softwareResearch && ok && task.tool == "check_files")
+        localProof.insert("localVerifiedPaths", event.value("localVerifiedPaths"));
+    m_evidence.insert(task.evidenceId, localProof); emit toolResult(task.jobId, task.correlationId, result);
+}
+void LocalExecutionGateway::cancel() {
+    m_cancelling = true; m_approval = {};
+    for (const auto &id : m_tasks.keys()) {
+        if (m_runtime->ownsLocalTask(id)) m_runtime->cancelTask(id);
+        else m_tasks.remove(id); // Identity changes may already have retired the old Runtime tasks.
+    }
+    emit statusChanged(status());
+}
+void LocalExecutionGateway::end() { cancel(); m_jobId.clear(); m_root.clear(); m_entry.clear(); m_healthFile.clear(); }
+bool LocalExecutionGateway::approve(const QString &taskId) {
+    if (m_cancelling || !m_tasks.contains(taskId) || m_approval.value("taskId").toString() != taskId) return false;
+    m_approval = {}; m_runtime->approveTask(taskId); return true;
+}
+QJsonObject LocalExecutionGateway::status() const {
+    return {{"jobId", m_jobId}, {"activeTools", m_tasks.size()}, {"toolCount", m_toolCount}, {"cancelling", m_cancelling}, {"approval", m_approval}};
+}

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MyFolder 桌面观察 · 隔离 UI 测试</title>
+  <meta http-equiv="Content-Security-Policy" content="connect-src 'self' ws://127.0.0.1:5182;">
+</head>
+<body>
+  <aside style="padding:12px;background:#fff3d8;color:#765016">隔离预览：所有 API 由内存模拟，窗口操作不会发往真实设备。
+    <output id="request-log" aria-label="最后模拟请求">尚未操作</output>
+  </aside>
+  <div id="app"></div>
+  <script type="module">
+    // This is a dev-only Vite entry, not imported by the production entry.
+    import { createApp } from 'vue'
+    import { createPinia } from 'pinia'
+    import AgentTasksView from '/src/views/AgentTasksView.vue'
+    import { http } from '/src/api/index.ts'
+    import '/src/design.css'
+    const deviceId = 'desktop-preview-only'
+    const names = ['desktop.list_displays', 'desktop.list_windows', 'desktop.activate_window']
+    const tasks = []
+    const bounds = { x: 120, y: 90, width: 1280, height: 800 }
+    const windows = [
+      { windowId: '12345678-1234-1234-1234-123456789abc', title: 'MyFolder — 客户端设备与传输测试', className: 'QtWindow',
+        processId: 1234, bounds, displayId: 'DISPLAY1', dpi: 144, foreground: true, canActivate: true, minimized: false, maximized: false },
+      { windowId: '12345678-1234-1234-1234-123456789abd', title: '构建日志 — 中文长标题与边界布局验证窗口', className: 'TestWindow',
+        processId: 5678, bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, displayId: 'DISPLAY2', dpi: 96,
+        foreground: false, canActivate: false, minimized: true, maximized: false },
+    ]
+    http.defaults.adapter = async (config) => {
+      const path = config.url || ''
+      const now = new Date().toISOString()
+      let data = []
+      if (path === '/api/v1/devices') data = [{ deviceId, deviceName: 'Windows 隔离测试设备', deviceType: 'PC', online: true, lastSeenAt: now, osName: 'Windows 11' }]
+      else if (path.endsWith('/profile')) data = { deviceId, agentVersion: '2.0.0-dev', desktopSessionState: 'ONLINE', updatedAt: now,
+        profile: { authorityHarnessPolicy: 'STANDARD', authorityActivationState: 'ACTIVE', desktopAgent: { pid: 100, sessionId: '1', osExecutor: 'USER' } } }
+      else if (path.endsWith('/capabilities')) data = names.map((capability) => ({ deviceId, capability, capabilityVersion: '1.0', available: true, metadata: {}, updatedAt: now }))
+      else if (path === '/api/v2/agent/tasks' && config.method === 'post') {
+        const request = JSON.parse(config.data)
+        document.querySelector('#request-log').textContent = JSON.stringify(request)
+        const result = { observedAt: now, coordinateSpace: 'PHYSICAL_PIXELS' }
+        if (request.capability === 'desktop.list_windows') Object.assign(result, {
+          windows: windows.filter((window) => window.title.includes(request.payload.query || '')),
+          windowIdTtlMs: 60000, truncated: false,
+        })
+        if (request.capability === 'desktop.list_displays') result.displays = [
+          { displayId: 'DISPLAY1', primary: true, bounds: { x: 0, y: 0, width: 2560, height: 1440 }, workArea: bounds, rotationDegrees: 0 },
+          { displayId: 'DISPLAY2', primary: false, bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, workArea: bounds, rotationDegrees: 0 },
+        ]
+        data = { ...request, taskId: crypto.randomUUID(), accountId: 'preview', createdAt: now, updatedAt: now, result,
+          state: request.capability === 'desktop.activate_window' ? 'WAITING_APPROVAL' : 'SUCCEEDED' }
+        tasks.unshift(data)
+      } else if (path.endsWith('/approve')) {
+        const task = tasks.find((task) => path.includes(task.taskId))
+        if (task) Object.assign(task, { state: 'SUCCEEDED', result: { foreground: true } })
+        data = task
+      } else if (path === '/api/v2/agent/tasks') data = tasks
+      else if (path.endsWith('/events')) {
+        const task = tasks.find((task) => path.includes(task.taskId))
+        data = task ? [{ eventId: 'preview-event', taskId: task.taskId, sequence: 1, state: task.state, eventType: task.state,
+          occurredAt: now, data: task.result, message: '仅模拟结果', code: 'OK' }] : []
+      }
+      return { data: structuredClone(data), status: 200, statusText: 'OK', headers: {}, config }
+    }
+    createApp(AgentTasksView).use(createPinia()).mount('#app')
+  </script>
+</body>
+</html>

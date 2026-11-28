@@ -1,36 +1,11 @@
-﻿# Secrets and local environment files
-.env
-.env.*
-!.env.example
-*.p12
-*.pfx
-*.jks
-*.keystore
-
-# Java / Maven
-**/target/
-**/logs/
-*.log
-
-# Node / Web source build caches
-**/node_modules/
-**/.vite/
-
-# CMake / Qt
-**/build/
-**/build-*/
-**/CMakeFiles/
-**/CMakeCache.txt
-**/cmake_install.cmake
-**/Makefile
-**/*.user
-
-# Editors and operating systems
-.idea/
-.vscode/
-*.iml
-.DS_Store
-Thumbs.db
-
-# Runtime data
-**/.myfolder/
+.runtime/
+**/__pycache__/
+**/*.pyc
+Client/MyFolder/build-v2-perception/
+Client/ai-worker/build/
+Client/ai-worker/dist/
+web/node_modules/
+web/dist/
+/web/.env.production
+/web/web-dist-*.tar.gz
+/.vscode/
