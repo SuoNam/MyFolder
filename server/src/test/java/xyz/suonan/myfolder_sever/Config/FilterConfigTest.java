@@ -9,9 +9,20 @@ import xyz.suonan.myfolder_sever.Utils.JwtGen;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 
 class FilterConfigTest {
+    @Test
+    void agentHttpRoutesUseJwtWithoutInterceptingDeviceWebSocket() {
+        var config = new FilterConfig();
+        var filter = new TokenFilter(new ObjectMapper(), mock(JwtGen.class));
+        var registration = config.tokenFilterRegistration(filter);
+        assertEquals(java.util.Set.of("/api/v2/agent/tasks/*", "/api/v2/authority-sessions/*", "/api/v2/devices/*"),
+                registration.getUrlPatterns().stream().filter(path -> path.startsWith("/api/v2/"))
+                        .collect(java.util.stream.Collectors.toSet()));
+    }
+
     @Test
     void allLegacyMutationRoutesRequireJwtWhilePublicReadsStayOpen() {
         FilterConfig config = new FilterConfig();

@@ -57,6 +57,9 @@ public class DeviceInterceptor implements HandshakeInterceptor {
 
             attributes.put("userId", userId);
             attributes.put("deviceId", deviceId);
+            // Needed by Agent Protocol v2 event authentication after the HTTP
+            // handshake has been upgraded and request headers are no longer available.
+            attributes.put("deviceToken", deviceToken);
             attributes.put("deviceAddress", ip);
         }
 

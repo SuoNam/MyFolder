@@ -24,7 +24,9 @@ public class FilterConfig  {
                 "/file/delete", "/file/copy", "/directory/*",
                 "/api/v1/transfers/*", "/api/v1/devices", "/api/v1/devices/*",
                 "/api/v1/forwards", "/api/v1/forwards/*", "/api/v1/groups", "/api/v1/groups/*",
-                "/user/me/storage", "/api/v1/admin/*");
+                "/user/me/storage", "/api/v1/admin/*",
+                // The Agent WebSocket handshake uses device credentials, not the Web JWT.
+                "/api/v2/agent/tasks/*", "/api/v2/authority-sessions/*", "/api/v2/devices/*");
         registrationBean.setOrder(2);
         return registrationBean;
     }
