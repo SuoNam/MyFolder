@@ -93,6 +93,11 @@ QString modelContextText(QString value, int limit) {
     value.replace(absolutePath, QStringLiteral("[本地路径已隐藏]"));
     return value.trimmed().left(limit);
 }
+bool knownResearchScope(const QString &scope) {
+    static const QRegularExpression configuredScope(R"(\Ascan_(?:[1-9]|1[0-6])\z)");
+    return QStringList{"software", "program_files", "program_files_x86", "opt", "usr_bin", "usr_local_bin", "usr_share", "usr_lib"}.contains(scope)
+        || configuredScope.match(scope).hasMatch();
+}
 QJsonArray structureFromProofs(const QJsonObject &proofs) {
     QJsonArray directories;
     QSet<QString> seen;
@@ -101,7 +106,7 @@ QJsonArray structureFromProofs(const QJsonObject &proofs) {
         if (!proof.value("ok").toBool() || proof.value("tool").toString() != "list_files") continue;
         const auto args = proof.value("request").toObject().value("arguments").toObject();
         const auto scope = args.value("scope").toString("software");
-        if (!QStringList{"software", "program_files", "program_files_x86", "opt", "usr_bin", "usr_local_bin", "usr_share", "usr_lib"}.contains(scope)) continue;
+        if (!knownResearchScope(scope)) continue;
         auto relative = QDir::fromNativeSeparators(args.value("relativePath").toString());
         relative = QDir::cleanPath(relative.isEmpty() ? "." : relative);
         const auto identity = scope + ':' + relative;
@@ -130,11 +135,17 @@ QJsonArray structureFromProofs(const QJsonObject &proofs) {
     return directories;
 }
 void validate(const QJsonObject &context, const QJsonObject &analysis, const QJsonObject &proofs) {
-    fields(context, {"jobId", "softwareId", "kind", "rootPath", "softwareFingerprint", "model", "provider", "shareToolOutput", "catalogRevision", "automatic", "observationVersion"});
+    fields(context, {"jobId", "softwareId", "kind", "rootPath", "softwareFingerprint", "model", "provider", "shareToolOutput",
+                     "catalogRevision", "automatic", "observationVersion", "researchScopeFingerprint"});
+    text(context, "researchScopeFingerprint", 64, false);
     if (context.contains("automatic") && !context.value("automatic").isBool()) throw std::runtime_error("自动探索标记无效");
     if (!QStringList{"IDENTIFY", "EXPLORE"}.contains(context.value("kind").toString()) || !context.value("shareToolOutput").isBool()) throw std::runtime_error("分析上下文无效");
     text(context, "model", 128, false); text(context, "provider", 2048, false); text(context, "rootPath", 2048, false);
-    fields(analysis, {"description", "identifiedAs", "capabilities", "softwareId", "evidence", "steps", "usage", "researchSources"});
+    fields(analysis, {"description", "identifiedAs", "capabilities", "softwareId", "evidence", "steps", "usage", "researchSources", "researchWarning"});
+    if (analysis.contains("researchWarning") &&
+        !QStringList{"WEB_SEARCH_QUERY_INVALID", "WEB_SEARCH_HTTP_ERROR", "WEB_SEARCH_TIMEOUT", "WEB_SEARCH_CONNECTION_FAILED",
+                     "WEB_SEARCH_RESPONSE_INVALID", "WEB_SEARCH_NO_EVIDENCE"}.contains(analysis.value("researchWarning").toString()))
+        throw std::runtime_error("联网研究状态无效");
     if (analysis.value("softwareId").toString() != context.value("softwareId").toString() || context.value("softwareId").toString().isEmpty()) throw std::runtime_error("AI 结果与软件身份不匹配");
     text(analysis, "description", 8192, false);
     if (!analysis.value("description").isString()) throw std::runtime_error("软件描述缺失");
@@ -197,7 +208,7 @@ QJsonArray relativeResearchObservations(const QJsonObject &proofs) {
             || proof.value("code").toString() != "RESEARCH_FILES_CHECKED") continue;
         const auto data = proof.value("data").toObject();
         const auto scope = data.value("scope").toString();
-        if (!QStringList{"software", "program_files", "program_files_x86", "opt", "usr_bin", "usr_local_bin", "usr_share", "usr_lib"}.contains(scope)) continue;
+        if (!knownResearchScope(scope)) continue;
         for (const auto &value : data.value("files").toArray()) {
             const auto fact = value.toObject();
             const auto rel = fact.value("relativePath").toString();
@@ -212,6 +223,24 @@ QJsonArray relativeResearchObservations(const QJsonObject &proofs) {
         }
     }
     return files;
+}
+QJsonArray manifestObservations(const QJsonObject &proofs) {
+    QJsonArray observed;
+    for (int i = 1; i <= 16; ++i) {
+        const auto proof = proofs.value(QString("e%1").arg(i)).toObject();
+        if (!proof.value("ok").toBool() || proof.value("tool").toString() != "read_metadata"
+            || proof.value("code").toString() != "RESEARCH_METADATA_READ") continue;
+        // Only the Qt-projected fields are present here. Never use the request
+        // or a local absolute path as historical model context.
+        auto data = proof.value("data").toObject();
+        data.remove("relativePath");
+        const auto scope = data.value("scope").toString();
+        if (!knownResearchScope(scope)) continue;
+        QJsonArray next = observed; next.append(data);
+        if (encode(QJsonObject{{"manifests", next}}).size() > 4096 || observed.size() >= 8) break;
+        observed = std::move(next);
+    }
+    return observed;
 }
 QJsonArray researchSources(const QJsonObject &analysis) {
     const auto sources = analysis.value("researchSources");
@@ -255,7 +284,7 @@ QJsonObject CapabilityStore::previousExploration(const QString &path, const QJso
     const auto job = profile.value("jobId").toString();
     if (QUuid(job).isNull()) return {};
     QJsonObject context{{"kind", profile.value("kind")},
-        {"observedAt", profile.value("completedAt")}, {"description", modelContextText(profile.value("description").toString(), 1000)}};
+        {"observedAt", profile.value("completedAt")}, {"description", modelContextText(profile.value("description").toString(), 4096)}};
     QJsonArray capabilities;
     for (const auto &value : catalog.value("records").toArray()) {
         const auto row = value.toObject();
@@ -299,6 +328,8 @@ QJsonObject CapabilityStore::previousExploration(const QString &path, const QJso
     context.insert("observedStructure", directories);
     const auto verifiedFiles = profile.value("verifiedFileObservations").toArray();
     if (!verifiedFiles.isEmpty()) context.insert("verifiedFiles", verifiedFiles);
+    const auto manifests = profile.value("manifestObservations").toArray();
+    if (!manifests.isEmpty()) context.insert("observedMetadata", manifests);
     return context;
 }
 QJsonObject CapabilityStore::load(const QString &path) {
@@ -343,14 +374,19 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
         if (QUuid(jobId).isNull() || proofs.size() > 16) throw std::runtime_error("分析任务或证据数量无效");
         const auto at = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         const auto sources = researchSources(analysis);
-        const auto keyPaths = sources.isEmpty() ? QJsonArray{} : checkedResearchPaths(proofs);
+        const auto keyPaths = checkedResearchPaths(proofs);
         if (!sources.isEmpty() && keyPaths.isEmpty() && analysis.value("description").toString().trimmed().isEmpty())
             throw std::runtime_error("没有可保存的软件报告证据");
         QJsonObject profile = context; profile.insert("description", analysis.value("description")); profile.insert("identifiedAs", analysis.value("identifiedAs"));
         profile.insert("completedAt", at); profile.insert("status", "DESCRIBED");
         profile.insert("usage", analysis.value("usage")); profile.insert("steps", analysis.value("steps"));
         profile.insert("directoryObservations", context.value("shareToolOutput").toBool() ? structureFromProofs(proofs) : QJsonArray{});
+        if (context.value("shareToolOutput").toBool()) {
+            const auto manifests = manifestObservations(proofs);
+            if (!manifests.isEmpty()) profile.insert("manifestObservations", manifests);
+        }
         if (!sources.isEmpty()) profile.insert("researchSources", sources);
+        if (analysis.contains("researchWarning")) profile.insert("researchWarning", analysis.value("researchWarning"));
         if (!keyPaths.isEmpty()) {
             profile.insert("keyFilePaths", keyPaths);
             profile.insert("verifiedFileObservations", relativeResearchObservations(proofs));
@@ -396,6 +432,7 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
                 row.insert("jobId", jobId); row.insert("describedAt", at); row.insert("availability", "UNKNOWN"); row.insert("availabilityReason", "NOT_CHECKED");
                 row.insert("softwareFingerprint", context.value("softwareFingerprint")); row.insert("rootPath", context.value("rootPath"));
                 if (!sources.isEmpty()) row.insert("researchSources", sources);
+                if (analysis.contains("researchWarning")) row.insert("researchWarning", analysis.value("researchWarning"));
                 if (!keyPaths.isEmpty()) row.insert("keyFilePaths", keyPaths);
                 if (encode(row).size() > 16 * 1024) throw std::runtime_error("单条能力描述超过保存上限");
                 query.prepare("INSERT INTO cap_record(id,software_id,data) VALUES(?,?,?)"); query.addBindValue(id); query.addBindValue(softwareId); query.addBindValue(encode(row));

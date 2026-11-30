@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSet>
+#include <QStringList>
 
 class LocalExecutionGateway : public QObject {
     Q_OBJECT
@@ -11,7 +12,7 @@ public:
     explicit LocalExecutionGateway(AgentRuntime *runtime, QObject *parent = nullptr);
     bool begin(const QString &jobId, const QJsonObject &software, const QString &root,
                 bool allowExecution, QString *error = nullptr, bool metadataOnly = false, bool healthProbe = false,
-                bool softwareResearch = false);
+                bool softwareResearch = false, const QJsonObject &researchConfiguration = {});
     void dispatch(const QString &jobId, const QString &correlationId, const QJsonObject &request);
     void cancel();
     void end();
@@ -29,6 +30,7 @@ private:
     QString resolve(const QString &relative, bool directory, QString *error, const QString &rootOverride = {}) const;
     QString evidenceRoot(const QString &scope) const;
     QString researchRoot(const QString &scope) const;
+    bool researchPathExcluded(const QString &path) const;
     QJsonObject inspectHealthFile(const QString &path, bool registered) const;
     AgentRuntime *m_runtime;
     QString m_jobId, m_root, m_entry;
@@ -40,6 +42,8 @@ private:
     QString m_healthFile;
     bool m_hadInstallLocation = false;
     QString m_softwareName;
+    QHash<QString, QString> m_researchRoots;
+    QStringList m_researchExclusions;
     QHash<QString, Task> m_tasks;
     QSet<QString> m_seenCorrelations;
     QJsonObject m_evidence;

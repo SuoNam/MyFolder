@@ -49,7 +49,7 @@ class Job(StrictModel):
     plainDescription: bool = False
     automatic: bool = False
     researchSoftware: bool = False
-    researchScopes: list[str] = Field(default_factory=list, max_length=8)
+    researchScopes: list[str] = Field(default_factory=list, max_length=24)
 
     @property
     def total_timeout_seconds(self) -> float | None:
@@ -60,7 +60,7 @@ class Job(StrictModel):
 
 class ToolDecision(StrictModel):
     action: Literal["tool"]
-    tool: Literal["list_files", "read_text", "run_entry", "run_program", "check_files"]
+    tool: Literal["list_files", "read_text", "run_entry", "run_program", "check_files", "read_metadata"]
     arguments: dict[str, Any]
     reason: str = Field(min_length=1, max_length=1024)
 

@@ -11,6 +11,14 @@ from .models import Job, WorkerError
 MODEL_READ_IDLE_SECONDS = 5 * 60
 MODEL_CONNECT_SECONDS = 60
 SEARCH_CONNECT_SECONDS = 8
+RESEARCH_TOPICS = {
+    "COMPONENTS": "components manifests detection installed modules",
+    "ENVIRONMENTS": "list local environments dependencies packages",
+    "EXTENSIONS": "installed plugins extensions manifest locations",
+    "MODELS": "local models inventory storage manifests",
+    "CLI": "command line options capabilities inspect formats",
+    "INSTALLATION": "installation layout components file locations",
+}
 
 
 class ModelClient:
@@ -34,8 +42,8 @@ class ModelClient:
         # HTTPX applies read timeout to each receive, not the whole request.
         return httpx.Timeout(idle_seconds, connect=connect_seconds)
 
-    async def research_software(self) -> list[dict[str, str]]:
-        """Always perform an actual search, on the configured provider's own origin."""
+    async def research_software(self, topic: str = "COMPONENTS") -> list[dict[str, str]]:
+        """Use only redacted inventory fields and a fixed public lookup topic."""
         parts = []
         secret = self.job.model.apiKey.get_secret_value()
         for key, limit in (("name", 60), ("publisher", 25), ("version", 15)):
@@ -47,7 +55,8 @@ class ModelClient:
                     parts.append(value)
             if key == "name" and not parts:
                 raise WorkerError("WEB_SEARCH_QUERY_INVALID", "没有可安全用于搜索的软件名称")
-        query = (" ".join(parts) + " official documentation usage installation files")[:128].rstrip()
+        suffix = " official docs " + RESEARCH_TOPICS.get(topic, RESEARCH_TOPICS["COMPONENTS"])
+        query = " ".join(parts)[:128 - len(suffix)].rstrip() + suffix
         base = urlsplit(self.job.model.baseUrl)
         path = base.path.rstrip("/")
         if not path.endswith("/v1"):
@@ -74,9 +83,9 @@ class ModelClient:
             if not isinstance(results, list):
                 raise WorkerError("WEB_SEARCH_RESPONSE_INVALID", "联网搜索没有返回有效的资料列表")
         except httpx.TimeoutException:
-            raise WorkerError("WEB_SEARCH_TIMEOUT", "联网搜索超时，本轮未生成报告") from None
+            raise WorkerError("WEB_SEARCH_TIMEOUT", "联网搜索超时") from None
         except httpx.HTTPError:
-            raise WorkerError("WEB_SEARCH_CONNECTION_FAILED", "连不上联网搜索服务，本轮未生成报告") from None
+            raise WorkerError("WEB_SEARCH_CONNECTION_FAILED", "连不上联网搜索服务") from None
         except ValueError:
             raise WorkerError("WEB_SEARCH_RESPONSE_INVALID", "联网搜索响应无法解析") from None
         sources: list[dict[str, str]] = []
@@ -104,7 +113,7 @@ class ModelClient:
             if len(sources) >= 5:
                 break
         if not sources:
-            raise WorkerError("WEB_SEARCH_NO_EVIDENCE", "联网搜索没有返回可用资料，本轮未生成报告")
+            raise WorkerError("WEB_SEARCH_NO_EVIDENCE", "联网搜索没有返回可用资料")
         return sources
 
     async def decide(self, messages: list[dict[str, str]]) -> dict[str, Any] | str:

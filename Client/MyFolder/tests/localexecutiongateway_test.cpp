@@ -21,9 +21,137 @@ private slots:
     void checksRegisteredFileEvenWithoutDirectory();
     void followsExplicitSharedListingForUnscopedChecks();
     void researchFilesAreReadOnlyAndOnlyRelativeNamesReachWorker();
+    void researchReadsOnlySelectedManifestFields();
+    void researchReadsXmlMetadataWithoutDtd();
+    void researchScopeUsesConfiguredRootsAndExclusions();
 };
 static QJsonObject request(const QString &tool, const QJsonObject &arguments) { return {{"tool", tool}, {"arguments", arguments}, {"reason", "test"}}; }
 static void touch(const QString &path, const QByteArray &bytes = "plain text") { QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly)); file.write(bytes); }
+void LocalExecutionGatewayTest::researchReadsOnlySelectedManifestFields() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    QVERIFY(QDir(fixture.path()).mkpath("envs/cv/conda-meta"));
+    touch(fixture.filePath("envs/cv/conda-meta/opencv.json"),
+          R"({"name":"opencv","version":"4.9.0","build":"py311_cuda","url":"https://private.example/path","token":"private-fixture"})");
+    touch(fixture.filePath("package.json"), R"({"name":"@vendor/example","version":"1.2.3","scripts":{"prepare":"private-fixture"}})");
+    touch(fixture.filePath("envs/cv/module-profile.json"),
+          R"({"name":"vision-module","version":"2.3.4","id":"vision","architecture":"x64","token":"do-not-export-token","config":{"password":"do-not-export-password"},"path":"C:\\private\\models","scripts":{"setup":"do-not-export-script"}})");
+    touch(fixture.filePath("secrets.json"), R"({"name":"source","version":"1"})");
+    touch(fixture.filePath("plain.txt"), R"({"name":"text","version":"1"})");
+    touch(fixture.filePath("envs/cv/conda-meta/invalid.json"), R"({"name":"C:\\private","version":"1"})");
+    AgentRuntime runtime; runtime.clearCredentials();
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult);
+    QString error;
+    QVERIFY2(gateway.begin("manifest-job", {{"name", "Example"}}, fixture.path(), false, &error, true, false, true), qPrintable(error));
+    const auto read = [&](const QString &correlation, const QString &path) {
+        gateway.dispatch("manifest-job", correlation, request("read_metadata", {{"relativePath", path}}));
+        return results.last()[2].toJsonObject();
+    };
+    const auto conda = read("conda", "envs/cv/conda-meta/opencv.json");
+    QCOMPARE(conda.value("code").toString(), QString("RESEARCH_METADATA_READ"));
+    QCOMPARE(conda.value("data").toObject().value("name").toString(), QString("opencv"));
+    QCOMPARE(conda.value("data").toObject().value("build").toString(), QString("py311_cuda"));
+    const auto npm = read("npm", "package.json");
+    QCOMPARE(npm.value("data").toObject().value("name").toString(), QString("@vendor/example"));
+    gateway.dispatch("manifest-job", "profile", request("read_metadata", {
+        {"scope", "software"}, {"relativePath", "envs/cv/module-profile.json"}}));
+    const auto profile = results.last()[2].toJsonObject();
+    QVERIFY(profile.value("ok").toBool());
+    const auto fields = profile.value("data").toObject();
+    QCOMPARE(fields.value("name").toString(), QString("vision-module"));
+    QCOMPARE(fields.value("version").toString(), QString("2.3.4"));
+    for (const auto &field : {"token", "config", "path", "scripts"})
+        QVERIFY2(!fields.contains(field), field);
+    QVERIFY(!QJsonDocument(profile).toJson().contains("do-not-export"));
+    QVERIFY(!QJsonDocument(profile).toJson().contains(fixture.path().toUtf8()));
+    QVERIFY(!QJsonDocument(conda).toJson().contains("private"));
+    QVERIFY(!QJsonDocument(npm).toJson().contains("private"));
+    QVERIFY(!read("secrets", "secrets.json").value("ok").toBool());
+    QVERIFY(!read("unsupported-format", "plain.txt").value("ok").toBool());
+    gateway.dispatch("manifest-job", "unknown-scope", request("read_metadata", {
+        {"scope", "unknown"}, {"relativePath", "package.json"}}));
+    QVERIFY(!results.last()[2].toJsonObject().value("ok").toBool());
+    QCOMPARE(read("escape", "envs/../package.json").value("code").toString(), QString("TOOL_PATH_DENIED"));
+    QCOMPARE(read("invalid", "envs/cv/conda-meta/invalid.json").value("code").toString(), QString("RESEARCH_METADATA_INVALID"));
+    gateway.end();
+}
+void LocalExecutionGatewayTest::researchReadsXmlMetadataWithoutDtd() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    touch(fixture.filePath("product.xml"),
+          R"(<product name="vision-module" version="2.3.4" path="C:/private/models"><script>do-not-export-script</script><password>do-not-export-password</password></product>)");
+    touch(fixture.filePath("product-with-dtd.xml"),
+          R"(<?xml version="1.0"?><!DOCTYPE product><product name="vision-module" version="2.3.4"/>)");
+    AgentRuntime runtime; runtime.clearCredentials();
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult);
+    QString error;
+    QVERIFY2(gateway.begin("xml-job", {{"name", "Example"}}, fixture.path(), false, &error, true, false, true), qPrintable(error));
+    gateway.dispatch("xml-job", "xml", request("read_metadata", {{"relativePath", "product.xml"}}));
+    QCOMPARE(results.count(), 1);
+    const auto result = results.last()[2].toJsonObject();
+    QVERIFY2(result["ok"].toBool(), qPrintable(result["message"].toString()));
+    const auto data = result["data"].toObject();
+    QCOMPARE(data["name"].toString(), QString("vision-module"));
+    QCOMPARE(data["version"].toString(), QString("2.3.4"));
+    QVERIFY(!data.contains("path"));
+    QVERIFY(!QJsonDocument(result).toJson().contains("do-not-export"));
+    gateway.dispatch("xml-job", "xml-dtd", request("read_metadata", {{"relativePath", "product-with-dtd.xml"}}));
+    QCOMPARE(results.count(), 2);
+    QVERIFY(!results.last()[2].toJsonObject()["ok"].toBool());
+    gateway.end();
+}
+void LocalExecutionGatewayTest::researchScopeUsesConfiguredRootsAndExclusions() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    QVERIFY(QDir(fixture.path()).mkpath("software"));
+    QVERIFY(QDir(fixture.path()).mkpath("extra/excluded"));
+    touch(fixture.filePath("extra/features.json"), R"({"name":"features","version":"1.0"})");
+    touch(fixture.filePath("extra/excluded/features.json"), R"({"name":"excluded-module","version":"9.0"})");
+    AgentRuntime runtime; runtime.clearCredentials();
+    runtime.configure("configured-scope-test", "test-token");
+    runtime.setAuthorityState("STANDARD", "STANDARD", "USER", "ACTIVE");
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult);
+    QString error;
+    const QJsonObject configuration{{"roots", QJsonArray{fixture.filePath("extra")}},
+        {"exclusions", QJsonArray{fixture.filePath("extra/excluded")}}};
+    QVERIFY2(gateway.begin("custom-scope-job", {{"name", "Example"}}, fixture.filePath("software"),
+                           false, &error, true, false, true, configuration), qPrintable(error));
+    QVERIFY(gateway.researchScopes().contains("scan_1"));
+    QVERIFY(!gateway.researchScopes().contains(fixture.filePath("extra")));
+
+    gateway.dispatch("custom-scope-job", "scan", request("list_files", {
+        {"scope", "scan_1"}, {"relativePath", "."}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+    const auto listed = results.last()[2].toJsonObject();
+    QVERIFY2(listed["ok"].toBool(), qPrintable(listed["message"].toString()));
+    const auto entries = listed["data"].toObject()["entries"].toArray();
+    bool foundManifest = false;
+    for (const auto &entry : entries) {
+        const auto name = entry.toObject()["name"].toString();
+        foundManifest |= name == "features.json";
+        QVERIFY(name != "excluded");
+    }
+    QVERIFY(foundManifest);
+    QVERIFY(!QJsonDocument(listed).toJson().contains(fixture.path().toUtf8()));
+
+    gateway.dispatch("custom-scope-job", "read-in-scope", request("read_metadata", {
+        {"scope", "scan_1"}, {"relativePath", "features.json"}}));
+    QCOMPARE(results.count(), 2);
+    const auto manifest = results.last()[2].toJsonObject();
+    QVERIFY2(manifest["ok"].toBool(), qPrintable(manifest["message"].toString()));
+    QCOMPARE(manifest["data"].toObject()["name"].toString(), QString("features"));
+
+    gateway.dispatch("custom-scope-job", "read-excluded", request("read_metadata", {
+        {"scope", "scan_1"}, {"relativePath", "excluded/features.json"}}));
+    QCOMPARE(results.count(), 3);
+    QVERIFY(!results.last()[2].toJsonObject()["ok"].toBool());
+    gateway.dispatch("custom-scope-job", "list-excluded", request("list_files", {
+        {"scope", "scan_1"}, {"relativePath", "excluded"}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 4, 5000);
+    QVERIFY(!results.last()[2].toJsonObject()["ok"].toBool());
+    gateway.end();
+    runtime.clearCredentials();
+}
 void LocalExecutionGatewayTest::readsMetadataAndRejectsEscapesSecretsAndUnknownTools() {
     QStandardPaths::setTestModeEnabled(true); QTemporaryDir fixture; QVERIFY(fixture.isValid());
     touch(fixture.filePath("README.txt")); touch(fixture.filePath("password.txt")); touch(fixture.filePath("binary.dat"), QByteArray("\0\1\2", 3));
@@ -248,6 +376,7 @@ void LocalExecutionGatewayTest::researchFilesAreReadOnlyAndOnlyRelativeNamesReac
     const auto app = fixture.filePath("Vendor/App/app.exe");
     touch(app);
     touch(fixture.filePath("Vendor/App/password.txt"));
+    touch(fixture.filePath("Vendor/App/features.json"), R"({"name":"features","version":"1.0"})");
     AgentRuntime runtime;
     runtime.configure("research-scope-test", "test-token");
     runtime.setAuthorityState("STANDARD", "STANDARD", "USER", "ACTIVE");
@@ -282,6 +411,12 @@ void LocalExecutionGatewayTest::researchFilesAreReadOnlyAndOnlyRelativeNamesReac
     QVERIFY(!QJsonDocument(result["data"].toObject()).toJson().contains(app.toUtf8()));
     const auto proof = gateway.evidence()["e1"].toObject()["localVerifiedPaths"].toArray();
     QCOMPARE(proof, QJsonArray{QFileInfo(app).canonicalFilePath()});
+    gateway.dispatch("research", "read-manifest", request("read_metadata", {
+        {"scope", scope}, {"relativePath", prefix + "features.json"}}));
+    const auto manifest = results.last()[2].toJsonObject();
+    QVERIFY(manifest["ok"].toBool());
+    QCOMPARE(manifest["data"].toObject()["name"].toString(), QString("features"));
+    QVERIFY(!QJsonDocument(manifest).toJson().contains(fixture.path().toUtf8()));
     gateway.dispatch("research", "deny", request("run_program", {{"relativeExecutable", prefix + "app.exe"}, {"arguments", QJsonArray{}}}));
     QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("AUTOMATIC_METADATA_ONLY"));
     gateway.end(); runtime.clearCredentials();

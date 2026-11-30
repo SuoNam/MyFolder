@@ -13,7 +13,7 @@ from unittest.mock import patch
 import httpx
 from myfolder_worker.models import Job, WorkerError
 from myfolder_worker.model_client import ModelClient
-from myfolder_worker.flow import ExplorationFlow, redact_value
+from myfolder_worker.flow import ExplorationFlow, parse_plain_tool, redact_value
 from myfolder_worker.main import strict_json
 
 
@@ -167,16 +167,21 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(first["remainingTimeMs"])
         self.assertIsNone(last_payload["toolBudget"]["remainingTimeMs"])
 
-    async def test_research_searches_first_then_scans_and_keeps_confirmed_report_facts(self):
+    async def test_research_plans_target_then_searches_and_keeps_evidence_backed_prose(self):
         job = self.job(kind="EXPLORE", automatic=True, plainDescription=True,
                        researchSoftware=True, researchScopes=["program_files"])
         events, messages = [], []
         answers = [
+            "ENVIRONMENTS",
             "软件用途：压缩文件 [w1]",
             'LIST: {"scope":"program_files","path":"Vendor/App"}',
             'CHECK: {"scope":"program_files","paths":["Vendor/App/app.exe"]}',
-            "软件用途：压缩与解压文件 [w1]\n使用方式：打开文件后选择解压 [w1]\n"
-            "软件用途：无法确认其他功能 [w1]\n使用方式：臆造用法 [w9]\n关键文件路径：C:/fake/app.exe"
+            'READ_METADATA: {"path":"Vendor/App/plugins/acme/build-info.json"}',
+            'READ_METADATA: {"scope":"program_files","path":"Vendor/App/plugins/acme/build-info.json"}',
+            "## 本机组件\n本机找到程序文件，尚未验证运行 [e2]。\n"
+            "插件元数据显示版本为 2.1 [e3]。\n"
+            "使用方式：打开文件后选择解压 [w1]\n"
+            "臆造用法 [w9]\n臆造组件 [e99]\n关键文件路径：C:/fake/app.exe [e2]"
         ]
         async def provider(request):
             if request.url.path == "/v1/tools/search":
@@ -186,6 +191,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(json.loads(request.content)["query"]), 128)
                 self.assertNotIn(b"DO-NOT-SHARE-PATH", request.content)
                 self.assertIn(b"Example", request.content)
+                self.assertIn(b"list local environments", request.content)
                 return httpx.Response(200, json={"results":[
                     {"url":"https://docs.example.com/app", "title":"Official usage", "summary":"App compresses and extracts files. Open archive and select Extract."}
                 ]})
@@ -199,13 +205,36 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             if name == "list_files":
                 self.assertEqual(args["relativePath"], "Vendor/App")
                 return {"ok":True, "data":{"entries":[{"name":"app.exe","type":"FILE"}]}}
+            if name == "read_metadata":
+                self.assertEqual(args["relativePath"], "Vendor/App/plugins/acme/build-info.json")
+                return {"ok": True, "data": {"name": "acme", "version": "2.1"}}
             return {"ok":True, "data":{"files":[{"relativePath":"Vendor/App/app.exe","state":"PRESENT"}]}}
         result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _:None).run()
-        self.assertEqual(events, ["search", "model", "model", "list_files", "model", "check_files", "model"])
-        self.assertEqual(result["description"], "软件用途：压缩与解压文件 [w1]\n使用方式：打开文件后选择解压 [w1]")
+        self.assertEqual(events, ["model", "search", "model", "model", "list_files", "model", "check_files",
+                                  "model", "model", "read_metadata", "model"])
+        self.assertEqual(result["description"], "本机组件：\n本机找到程序文件，尚未验证运行 [e2]。\n插件元数据显示版本为 2.1 [e3]。\n使用方式：打开文件后选择解压 [w1]")
+        self.assertEqual(result["capabilities"][0]["evidenceIds"], ["e2", "e3"])
+        self.assertEqual(result["capabilities"][0]["availability"], "UNKNOWN")
         self.assertEqual(result["researchSources"], [{"id":"w1","url":"https://docs.example.com/app","title":"Official usage"}])
-        self.assertIn("先根据资料", messages[1][-1]["content"])
-        self.assertEqual(json.loads(messages[0][1]["content"])["researchScopes"], ["program_files"])
+        self.assertIn("请先用 LIST、CHECK 或 READ_METADATA", messages[2][-1]["content"])
+        self.assertIn("scope 必须来自 researchScopes", messages[5][-1]["content"])
+        self.assertEqual(json.loads(messages[1][1]["content"])["researchScopes"], ["program_files"])
+
+    def test_read_metadata_accepts_only_relative_path_request_shape(self):
+        request = 'READ_METADATA: {"path":"plugins/acme/info.json"}'
+        tool = parse_plain_tool(request, "EXPLORE", True, research=True)
+        self.assertEqual(tool["arguments"], {"relativePath": "plugins/acme/info.json"})
+        for reply in (
+            'READ_METADATA: {"path":" "}',
+            'READ_METADATA: {"path":"info.json","scope":42}',
+            'READ_METADATA: {"path":"info.json","scope":""}',
+            'READ_METADATA: {"path":"info.json","raw":true}',
+        ):
+            with self.subTest(reply=reply), self.assertRaises(WorkerError) as error:
+                parse_plain_tool(reply, "EXPLORE", True, research=True)
+            self.assertEqual(error.exception.code, "MODEL_TOOL_REQUEST_INVALID")
+        with self.assertRaises(WorkerError):
+            parse_plain_tool(request, "CHECK_AVAILABILITY", True)
 
     async def test_research_search_failure_never_falls_back_to_model_guess(self):
         job = self.job(kind="IDENTIFY", automatic=True, plainDescription=True, researchSoftware=True)
@@ -215,10 +244,53 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(503)
         async def tool(*_):
             self.fail("No tool before successful online search")
-        with self.assertRaises(WorkerError) as error:
-            await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _:None).run()
-        self.assertEqual(error.exception.code, "WEB_SEARCH_HTTP_ERROR")
+        result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _:None).run()
+        self.assertEqual(result["researchWarning"], "WEB_SEARCH_HTTP_ERROR")
+        self.assertIn("软件清单中存在该软件记录", result["description"])
+        self.assertNotIn("researchSources", result)
         self.assertEqual(paths, ["/v1/tools/search"])
+
+    async def test_research_search_failure_keeps_local_evidence_and_does_not_execute(self):
+        job = self.job(automatic=True, plainDescription=True, researchSoftware=True, researchScopes=["software"])
+        actions, progress = [], []
+
+        async def provider(request):
+            if request.url.path.endswith("/tools/search"):
+                query = json.loads(request.content)["query"]
+                self.assertNotIn("private/config", query)
+                self.assertIn("components manifests", query)
+                return httpx.Response(503)
+            messages = json.loads(request.content)["messages"]
+            payload = json.loads(messages[1]["content"])
+            if "kind" not in payload:
+                reply = "MODELS private/config"
+            else:
+                self.assertEqual(payload["webResearchStatus"], "UNAVAILABLE")
+                self.assertEqual(payload["webSources"], [])
+                reply = 'RUN: {"program":"example.exe","arguments":["--version"]}'
+                if len(payload["toolResults"]) >= 2:
+                    reply = "本机发现插件目录 [e1]，插件版本为 2.1 [e2]。"
+                elif payload["toolResults"]:
+                    reply = 'READ_METADATA: {"path":"plugins/example/release-info.json"}'
+                elif len(messages) > 2:
+                    self.assertIn("不运行软件", messages[-1]["content"])
+                    reply = "LIST: ."
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+
+        async def tool(name, args, _):
+            actions.append(name)
+            if name == "read_metadata":
+                self.assertEqual(args, {"relativePath": "plugins/example/release-info.json"})
+                return {"ok": True, "data": {"name": "example", "version": "2.1"}}
+            return {"ok": True, "data": {"entries": [{"name": "plugins", "type": "DIRECTORY"}]}}
+
+        result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, progress.append).run()
+        self.assertEqual(actions, ["list_files", "read_metadata"])
+        self.assertEqual(result["description"], "本机发现插件目录 [e1]，插件版本为 2.1 [e2]。")
+        self.assertEqual(result["researchWarning"], "WEB_SEARCH_HTTP_ERROR")
+        warning, = [event for event in progress if event["stage"] == "WEB_RESEARCH_UNAVAILABLE"]
+        self.assertIn("HTTP 503", warning["message"])
+        self.assertNotIn("result", result["evidence"][0])
 
     async def test_health_retry_explains_incorrect_tool_argument_shape(self):
         job = self.job(kind="CHECK_AVAILABILITY", automatic=True, plainDescription=True)
@@ -257,6 +329,8 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                     for i in range(5)
                 ]})
             payload = json.loads(request.content)
+            if "kind" not in json.loads(payload["messages"][1]["content"]):
+                return httpx.Response(200, json={"choices":[{"message":{"content":"CLI"}}], "usage":{"total_tokens":12000}})
             input_bytes.append(len(json.dumps(payload["messages"], ensure_ascii=False).encode("utf-8")))
             n = len(input_bytes)
             answer = f"LIST: folder{n}" if n <= 3 else "软件用途：管理文档 [w1]"
@@ -268,7 +342,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             ]}}
         result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _:None).run()
         self.assertGreater(max(input_bytes), 24000)
-        self.assertEqual(result["usage"]["tokens"], 48000)
+        self.assertEqual(result["usage"]["tokens"], 60000)
         self.assertEqual(calls, ["list_files", "list_files", "list_files"])
         self.assertEqual(result["description"], "软件用途：管理文档 [w1]")
 
@@ -289,6 +363,8 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                         {"title":product, "url":f"https://docs.example.com/{product}", "summary":f"{product} manages files."}
                     ]})
                 payload = json.loads(json.loads(request.content)["messages"][1]["content"])
+                if "kind" not in payload:
+                    return httpx.Response(200, json={"choices":[{"message":{"content":"COMPONENTS"}}], "usage":None})
                 self.assertEqual([item["title"] for item in payload["webSources"]], [product])
                 answer = "LIST: ." if not payload["toolResults"] else "软件用途：管理文件 [w1]"
                 return httpx.Response(200, json={"choices":[{"message":{"content":answer}}], "usage":None})

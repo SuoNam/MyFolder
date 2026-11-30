@@ -62,7 +62,7 @@ Rectangle {
         }
     }
     function dirty() { if (!applying) modelDirty = true }
-    function withoutSources(value) { return (value || "").replace(/[ \t]*\[w\d+\]/g, "") }
+    function withoutSources(value) { return (value || "").replace(/[ \t]*\[[we]\d+\]/g, "") }
     function reportSections(value) {
         const description = [], usage = []
         for (const rawLine of withoutSources(value).split(/\r?\n/)) {
@@ -232,7 +232,7 @@ Rectangle {
         }
         Text {
             Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.muted; font.pixelSize: 11
-            text: qsTr("自动识别先联网查资料，再在本机只读核对关键文件、生成能力报告。软件任务不设总时限；模型建连最多等待 60 秒，连续 5 分钟未收到响应数据才判读取超时。需要支持搜索接口的模型服务，调用可能产生费用。本机绝对路径只在此设备显示。")
+            text: qsTr("AI 为每款软件选择调查方向，可检查安装目录及「软件发现」中已配置的扫描范围，并从 JSON/XML 清单提取软件元数据。不会向模型发送凭据或清单原文，也不会启动程序。联网搜索不可用时仍保留本机观察。模型调用可能产生费用；本机绝对路径只在此设备显示。")
         }
         Text { text: qsTr("兼容 Chat Completions 的 API 根地址"); color: Theme.ink2; font.pixelSize: 12 }
         UiInput { id: endpoint; objectName: "aiModelEndpoint"; Layout.fillWidth: true; enabled: !root.controlsBusy; placeholderText: "https://example.com/v1 或 http://127.0.0.1:port/v1"; onTextChanged: root.dirty() }
@@ -396,7 +396,14 @@ Rectangle {
                         UiButton { text: qsTr("复查"); enabled: !root.busy && !!capability.modelData.probeSpec;
                             onClicked: { checkDialog.value = capability.modelData; checkDialog.open() } }
                     }
-                    Text { Layout.fillWidth: true; text: (capability.modelData.researchSources || []).length > 0 ? qsTr("已联网查资料") : (capability.modelData.evidenceRefs || []).length > 0 ? qsTr("有本机观察") : qsTr("依据软件清单推断"); textFormat: Text.PlainText; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.Wrap }
+                    Text {
+                        Layout.fillWidth: true
+                        text: capability.modelData.researchWarning
+                            ? ((capability.modelData.evidenceRefs || []).length > 0 ? qsTr("未取得联网资料，已保留本机观察") : qsTr("未取得联网资料，已保留清单与核对结果"))
+                            : (capability.modelData.evidenceRefs || []).length > 0 ? qsTr("有本机观察")
+                            : (capability.modelData.researchSources || []).length > 0 ? qsTr("有公开资料，未验证本机能力") : qsTr("依据软件清单推断")
+                        textFormat: Text.PlainText; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.Wrap
+                    }
                     Text { Layout.fillWidth: true; text: root.withoutSources(capability.modelData.description); textFormat: Text.PlainText; color: Theme.ink2; font.pixelSize: 12; wrapMode: Text.Wrap; maximumLineCount: 4; elide: Text.ElideRight }
                 }
                 Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.lineSoft }

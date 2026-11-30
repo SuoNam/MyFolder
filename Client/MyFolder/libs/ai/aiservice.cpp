@@ -21,9 +21,14 @@
 namespace {
 constexpr qint64 kProgramCheckTtlMs = 12 * 60 * 60 * 1000;
 constexpr int kModelConnectionTestTimeoutMs = 120000;
-constexpr int kResearchObservationVersion = 3;
+constexpr int kResearchObservationVersion = 4;
 constexpr qsizetype kRecentFailures = 80;
 constexpr qint64 kFailureLogBytes = 1024 * 1024;
+QString researchScopeFingerprint(const QJsonObject &scope) {
+    const QJsonObject relevant{{"roots", scope.value("roots").toArray()}, {"exclusions", scope.value("exclusions").toArray()}};
+    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(relevant).toJson(QJsonDocument::Compact),
+                                                       QCryptographicHash::Sha256).toHex());
+}
 QString failureLogBackup(const QString &path) { return path + ".1"; }
 QJsonArray readFailureLog(const QString &path) {
     QJsonArray recent;
@@ -178,11 +183,25 @@ AiService::AiService(AgentRuntime *runtime, SoftwareDiscovery *discovery, const 
     for (auto &owned : m_autoLanes) {
         owned = std::make_unique<AutoLane>(runtime);
         auto *lane = owned.get();
+        connect(&lane->worker, &AiWorkerBridge::progress, this,
+                [this, lane](const QString &job, const QJsonObject &update) {
+            const auto code = update.value("code").toString();
+            if (lane->context.value("jobId").toString() != job
+                || update.value("stage").toString() != "WEB_RESEARCH_UNAVAILABLE" || !code.startsWith("WEB_SEARCH_")) return;
+            logAutomaticFailure(lane->context, code, update.value("message").toString());
+            announce();
+        });
         connect(&lane->worker, &AiWorkerBridge::toolRequested, this,
-                [lane](const QString &job, const QString &correlation, const QJsonObject &request) {
-            if (lane->context.value("jobId").toString() == job
-                && QStringList{"EXPLORE", "CHECK_AVAILABILITY"}.contains(lane->context.value("kind").toString()))
-                lane->gateway.dispatch(job, correlation, request);
+                [this, lane](const QString &job, const QString &correlation, const QJsonObject &request) {
+            const auto kind = lane->context.value("kind").toString();
+            if (lane->context.value("jobId").toString() != job || (kind != "EXPLORE" && kind != "CHECK_AVAILABILITY")) return;
+            if (kind == "EXPLORE" && lane->context.value("researchScopeFingerprint").toString() !=
+                researchScopeFingerprint(m_discovery->status().value("metadata").toObject().value("configuration").toObject())) {
+                lane->worker.sendToolResult(correlation, {{"ok", false}, {"code", "RESEARCH_SCOPE_CHANGED"},
+                    {"message", tr("本机扫描范围已变更，下轮按最新设置重新探索")}});
+                return;
+            }
+            lane->gateway.dispatch(job, correlation, request);
         });
         connect(&lane->worker, &AiWorkerBridge::cancellationRequested, &lane->gateway, &LocalExecutionGateway::cancel);
         connect(&lane->gateway, &LocalExecutionGateway::toolResult, this,
@@ -505,7 +524,8 @@ bool AiService::startAutomatic(AutoLane &lane, const QJsonObject &row, const QSt
     const bool research = explore || kind == "IDENTIFY";
     if (!lane.worker.setRuntime(runtimePython(), runtimeScript(), error)) return false;
     const auto job = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    if (explore && !lane.gateway.begin(job, row, root, false, error, true, false, true)) return false;
+    const auto researchScope = m_discovery->status().value("metadata").toObject().value("configuration").toObject();
+    if (explore && !lane.gateway.begin(job, row, root, false, error, true, false, true, researchScope)) return false;
     if (health && !lane.gateway.begin(job, row, root, true, error, false, true)) return false;
     const auto researchScopes = explore ? lane.gateway.researchScopes() : QJsonArray{};
     if (explore && researchScopes.isEmpty()) { lane.gateway.end(); return false; }
@@ -515,6 +535,7 @@ bool AiService::startAutomatic(AutoLane &lane, const QJsonObject &row, const QSt
         {"model", m_configuration.value("model")}, {"provider", m_configuration.value("baseUrl")},
         {"shareToolOutput", explore}, {"catalogRevision", m_discovery->status().value("revision")}, {"automatic", true},
         {"observationVersion", kResearchObservationVersion}};
+    if (research) lane.context.insert("researchScopeFingerprint", researchScopeFingerprint(researchScope));
     QJsonObject budget;
     if (!health) budget.insert("maxSteps", m_configuration.value("maxSteps"));
     auto workerFacts = row;
@@ -544,6 +565,9 @@ void AiService::saveNextAutomatic() {
             recordAutomatic(item.context, false, "SOFTWARE_CHANGED", tr("软件发生变化，旧结果未保存"));
             continue;
         }
+        const auto scopeVersion = item.context.value("researchScopeFingerprint").toString();
+        if (!scopeVersion.isEmpty() && scopeVersion != researchScopeFingerprint(
+                m_discovery->status().value("metadata").toObject().value("configuration").toObject())) continue;
         const auto path = ownedPath("capabilities.sqlite");
         m_autoSaving = item;
         m_cancel = std::make_shared<std::atomic_bool>(false);
@@ -640,6 +664,7 @@ void AiService::advanceAutomatic() {
     }
     const auto metadata = discovery.value("metadata").toObject();
     const auto scope = metadata.value("configuration").toObject();
+    const auto scopeFingerprint = researchScopeFingerprint(scope);
     if (metadata.value("scanSummary").toObject().value("status").toString() == "NOT_RUN"
         && (!scope.value("roots").toArray().isEmpty() || scope.value("includePathTools").toBool())) {
         show("DISCOVERING"); return;
@@ -660,10 +685,12 @@ void AiService::advanceAutomatic() {
         ++total;
         const auto old = prior.value(id);
         const auto current = CapabilityStore::softwareFingerprint(row);
+        const auto attempt = current + ':' + scopeFingerprint;
         const auto oldKind = old.value("kind").toString();
         const bool unchanged = old.value("softwareFingerprint").toString() == current && !m_invalidated.contains(id);
         if (unchanged && ((oldKind == "EXPLORE" && !old.value("automatic").toBool())
-                || old.value("observationVersion").toInt() >= kResearchObservationVersion)) {
+                || (old.value("observationVersion").toInt() >= kResearchObservationVersion
+                    && old.value("researchScopeFingerprint").toString() == scopeFingerprint))) {
             ++completed; continue;
         }
         auto root = row.value("installLocation").toString();
@@ -678,10 +705,6 @@ void AiService::advanceAutomatic() {
         const bool explore = !root.startsWith("//") && QDir::isAbsolutePath(root)
             && !systemDirectory && normalizedRoot.compare(QDir::cleanPath(QDir::homePath()), Qt::CaseInsensitive) != 0
             && !QDir(root).isRoot() && QFileInfo(root).isDir() && !ScopedScanner::isLinkedPath(root);
-        if ((oldKind == "EXPLORE" || old.value("automatic").toBool()) && old.value("softwareFingerprint").toString() == current
-            && !m_invalidated.contains(id) && (!old.value("automatic").toBool() || old.value("observationVersion").toInt() >= kResearchObservationVersion)) {
-            ++completed; continue;
-        }
         if (oldKind == "EXPLORE" && !explore && !old.value("rootPath").toString().isEmpty()) {
             if (!m_missingRootLogged.contains(id)) {
                 m_missingRootLogged.insert(id);
@@ -695,14 +718,14 @@ void AiService::advanceAutomatic() {
         bool running = false;
         for (const auto &lane : m_autoLanes) running = running || lane->context.value("softwareId").toString() == id;
         if (running) continue;
-        if (m_autoAttempts.value(id) == current) { skipped = true; ++failed; continue; }
+        if (m_autoAttempts.value(id) == attempt) { skipped = true; ++failed; continue; }
         if (old.isEmpty() && (analyses.size() >= 500 || m_catalog.value("records").toArray().size() >= 1000)) {
             limited = true; continue;
         }
         ++pending;
         for (auto &lane : m_autoLanes) {
             if (!lane->context.isEmpty() || lane->gateway.busy()) continue;
-            m_autoAttempts.insert(id, current);
+            m_autoAttempts.insert(id, attempt);
             QString error;
             latest = row.value("name").toString();
             const auto scanRoot = explore ? root : QString();
@@ -931,9 +954,9 @@ QJsonObject AiService::reportData() const {
                 {"availabilityReason", source.value("availabilityReason")}});
         for (const auto &key : {"id", "softwareId", "name", "description", "inferredPurpose", "confidence", "availability", "availabilityReason", "describedAt", "checkedAt"})
             if (source.contains(key)) row.insert(key, source.value(key).isString() ? QJsonValue(cleanReportText(source.value(key).toString())) : source.value(key));
-        if (source.contains("researchSources")) {
+        if (source.contains("researchSources") || source.contains("researchWarning")) {
             auto description = row.value("description").toString();
-            description.remove(QRegularExpression(" *\\[w[1-5]\\]"));
+            description.remove(QRegularExpression(" *\\[[we][0-9]+\\]"));
             row.insert("description", description);
         }
         rows.append(row);

@@ -10,6 +10,7 @@
 #include <QJsonArray>
 #include <QCryptographicHash>
 #include <QUuid>
+#include <algorithm>
 #include "../libs/ai/aiservice.h"
 #include "../libs/ai/capabilitystore.h"
 
@@ -96,6 +97,10 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
             ++calls;
             const auto messages = QJsonDocument::fromJson(buffer.mid(end + 4)).object().value("messages").toArray();
             const auto input = messages.size() > 1 ? QJsonDocument::fromJson(messages.at(1).toObject().value("content").toString().toUtf8()).object() : QJsonObject{};
+            if (messages.first().toObject().value("content").toString().contains("只回复一个主题标识")) {
+                send({{"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", "COMPONENTS"}}}}}}});
+                return;
+            }
             if (input.contains("webSources")) {
                 if (firstResearchTimeMs.isUndefined())
                     firstResearchTimeMs = input.value("toolBudget").toObject().value("remainingTimeMs");
@@ -103,7 +108,9 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
                 const QString answer = input.value("kind").toString() == "EXPLORE" && evidence.isEmpty()
                     ? input.value("researchScopes").toArray().contains("software") ? QStringLiteral("CHECK: [\"Example.exe\",\"Another.exe\"]")
                         : QStringLiteral("LIST: {\"scope\":\"program_files\",\"path\":\"Example\"}")
-                    : QStringLiteral("软件用途：提供编译器接口 [w1]\n使用方式：选择要编译的项目 [w1]");
+                    : input.value("webResearchStatus").toString() == "UNAVAILABLE"
+                        ? QStringLiteral("本机已核对程序文件，尚未验证运行 [e1]。")
+                        : QStringLiteral("软件用途：提供编译器接口 [w1]\n使用方式：选择要编译的项目 [w1]");
                 send({{"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", answer}}}}}},
                     {"usage", QJsonObject{{"total_tokens", 100}}}});
                 return;
@@ -171,8 +178,8 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
     QSignalSpy automaticUpdates(&service, &AiService::statusChanged);
     QVERIFY2(service.configureModel({{"apiKey", "service-test-secret"}}, &error), qPrintable(error));
     QTRY_VERIFY_WITH_TIMEOUT(calls > 4, 20000);
-    QVERIFY(searches > 0);
-    QVERIFY(firstResearchTimeMs.isNull());
+    QTRY_VERIFY_WITH_TIMEOUT(searches > 0, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(firstResearchTimeMs.isNull(), 20000);
     QTRY_VERIFY_WITH_TIMEOUT(service.status().value("lastJob").toObject().value("state").toString() == "SUCCEEDED"
         && service.status().value("lastJob").toObject().value("jobId").toString() !=
            service.status().value("batch").toObject().value("results").toArray().last().toObject().value("jobId").toString(), 20000);
@@ -199,7 +206,15 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
     QVERIFY(!QJsonDocument(service.reportData()).toJson().contains("WEB_SEARCH_HTTP_ERROR"));
     const auto inferred = service.page(0, 50, autoJob.value("softwareId").toString()).value("rows").toArray();
     QVERIFY(!inferred.isEmpty());
-    QVERIFY(!inferred[0].toObject().value("researchSources").toArray().isEmpty());
+    QVERIFY(!inferred[0].toObject().value("researchSources").toArray().isEmpty()
+            || inferred[0].toObject().value("researchWarning") == "WEB_SEARCH_HTTP_ERROR");
+    const auto rowsWithWarnings = [&service] {
+        const auto rows = service.page(0, 50).value("rows").toArray();
+        return std::any_of(rows.begin(), rows.end(), [](const QJsonValue &value) {
+            return value.toObject().value("researchWarning") == "WEB_SEARCH_HTTP_ERROR";
+        });
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(rowsWithWarnings(), 20000);
     QVERIFY(!QJsonDocument(service.reportData()).toJson().contains("example.com/docs"));
     QCOMPARE(inferred[0].toObject().value("availability").toString(), QString("UNKNOWN"));
     service.cancel();
