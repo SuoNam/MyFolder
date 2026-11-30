@@ -21,7 +21,7 @@
 namespace {
 constexpr qint64 kProgramCheckTtlMs = 12 * 60 * 60 * 1000;
 constexpr int kModelConnectionTestTimeoutMs = 120000;
-constexpr int kResearchObservationVersion = 4;
+constexpr int kResearchObservationVersion = 5;
 constexpr qsizetype kRecentFailures = 80;
 constexpr qint64 kFailureLogBytes = 1024 * 1024;
 QString researchScopeFingerprint(const QJsonObject &scope) {
@@ -183,6 +183,13 @@ AiService::AiService(AgentRuntime *runtime, SoftwareDiscovery *discovery, const 
     for (auto &owned : m_autoLanes) {
         owned = std::make_unique<AutoLane>(runtime);
         auto *lane = owned.get();
+        const auto scopeChanged = [this, lane] {
+            return lane->context.value("kind").toString() == "EXPLORE"
+                && lane->context.value("researchScopeFingerprint").toString() != researchScopeFingerprint(
+                    m_discovery->status().value("metadata").toObject().value("configuration").toObject());
+        };
+        const QJsonObject obsoleteScopeResult{{"ok", false}, {"code", "RESEARCH_SCOPE_CHANGED"},
+            {"message", tr("本机扫描范围已变更，下轮按最新设置重新探索")}};
         connect(&lane->worker, &AiWorkerBridge::progress, this,
                 [this, lane](const QString &job, const QJsonObject &update) {
             const auto code = update.value("code").toString();
@@ -192,21 +199,21 @@ AiService::AiService(AgentRuntime *runtime, SoftwareDiscovery *discovery, const 
             announce();
         });
         connect(&lane->worker, &AiWorkerBridge::toolRequested, this,
-                [this, lane](const QString &job, const QString &correlation, const QJsonObject &request) {
+                [lane, scopeChanged, obsoleteScopeResult](const QString &job, const QString &correlation, const QJsonObject &request) {
             const auto kind = lane->context.value("kind").toString();
             if (lane->context.value("jobId").toString() != job || (kind != "EXPLORE" && kind != "CHECK_AVAILABILITY")) return;
-            if (kind == "EXPLORE" && lane->context.value("researchScopeFingerprint").toString() !=
-                researchScopeFingerprint(m_discovery->status().value("metadata").toObject().value("configuration").toObject())) {
-                lane->worker.sendToolResult(correlation, {{"ok", false}, {"code", "RESEARCH_SCOPE_CHANGED"},
-                    {"message", tr("本机扫描范围已变更，下轮按最新设置重新探索")}});
+            if (scopeChanged()) {
+                lane->worker.sendToolResult(correlation, obsoleteScopeResult);
                 return;
             }
             lane->gateway.dispatch(job, correlation, request);
         });
         connect(&lane->worker, &AiWorkerBridge::cancellationRequested, &lane->gateway, &LocalExecutionGateway::cancel);
         connect(&lane->gateway, &LocalExecutionGateway::toolResult, this,
-                [lane](const QString &job, const QString &correlation, const QJsonObject &result) {
-            if (lane->context.value("jobId").toString() == job) lane->worker.sendToolResult(correlation, result);
+                [lane, scopeChanged, obsoleteScopeResult](const QString &job, const QString &correlation, const QJsonObject &result) {
+            // An asynchronous scan can outlive the authorization it started with.
+            if (lane->context.value("jobId").toString() == job)
+                lane->worker.sendToolResult(correlation, scopeChanged() ? obsoleteScopeResult : result);
         });
         connect(&lane->worker, &AiWorkerBridge::jobFinished, this,
                 [this, lane](const QString &job, bool ok, const QJsonObject &result, const QString &code, const QString &message) {
@@ -537,7 +544,11 @@ bool AiService::startAutomatic(AutoLane &lane, const QJsonObject &row, const QSt
         {"observationVersion", kResearchObservationVersion}};
     if (research) lane.context.insert("researchScopeFingerprint", researchScopeFingerprint(researchScope));
     QJsonObject budget;
-    if (!health) budget.insert("maxSteps", m_configuration.value("maxSteps"));
+    if (!health) {
+        const int baseSteps = qBound(1, m_configuration.value("maxSteps").toInt(8), 16);
+        budget.insert("maxSteps", baseSteps);
+        if (explore) budget.insert("complexMaxSteps", qMin(32, baseSteps * 2));
+    }
     auto workerFacts = row;
     if (health) workerFacts.insert("softwareRootAvailable", !root.isEmpty());
     if (research) workerFacts.insert("platform", QSysInfo::kernelType());

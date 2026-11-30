@@ -7,8 +7,12 @@
 #include <QJsonDocument>
 #include <QScopeGuard>
 #include <QDir>
+#include <QSet>
 #include <QUuid>
 #include "../libs/ai/localexecutiongateway.h"
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 class LocalExecutionGatewayTest : public QObject {
     Q_OBJECT
@@ -24,6 +28,10 @@ private slots:
     void researchReadsOnlySelectedManifestFields();
     void researchReadsXmlMetadataWithoutDtd();
     void researchScopeUsesConfiguredRootsAndExclusions();
+    void researchFindsNestedComponentsByNameAndSuffix();
+    void researchFindRespectsExecutionAndPathBoundaries();
+    void researchFindDoesNotFollowDirectoryLinks();
+    void researchCheckCollectsBinaryMetadataWithoutRunning();
 };
 static QJsonObject request(const QString &tool, const QJsonObject &arguments) { return {{"tool", tool}, {"arguments", arguments}, {"reason", "test"}}; }
 static void touch(const QString &path, const QByteArray &bytes = "plain text") { QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly)); file.write(bytes); }
@@ -32,7 +40,8 @@ void LocalExecutionGatewayTest::researchReadsOnlySelectedManifestFields() {
     QVERIFY(QDir(fixture.path()).mkpath("envs/cv/conda-meta"));
     touch(fixture.filePath("envs/cv/conda-meta/opencv.json"),
           R"({"name":"opencv","version":"4.9.0","build":"py311_cuda","url":"https://private.example/path","token":"private-fixture"})");
-    touch(fixture.filePath("package.json"), R"({"name":"@vendor/example","version":"1.2.3","scripts":{"prepare":"private-fixture"}})");
+    touch(fixture.filePath("package.json"),
+          R"({"name":"@vendor/example","version":"1.2.3","scripts":{"prepare":"private-fixture"},"dependencies":{"vision-core":"^2.1.0","do-not-export":"https://private.example/package"},"optionalDependencies":{"gpu-backend":"3.2.0"}})");
     touch(fixture.filePath("envs/cv/module-profile.json"),
           R"({"name":"vision-module","version":"2.3.4","id":"vision","architecture":"x64","token":"do-not-export-token","config":{"password":"do-not-export-password"},"path":"C:\\private\\models","scripts":{"setup":"do-not-export-script"}})");
     touch(fixture.filePath("secrets.json"), R"({"name":"source","version":"1"})");
@@ -52,7 +61,16 @@ void LocalExecutionGatewayTest::researchReadsOnlySelectedManifestFields() {
     QCOMPARE(conda.value("data").toObject().value("name").toString(), QString("opencv"));
     QCOMPARE(conda.value("data").toObject().value("build").toString(), QString("py311_cuda"));
     const auto npm = read("npm", "package.json");
-    QCOMPARE(npm.value("data").toObject().value("name").toString(), QString("@vendor/example"));
+    const auto npmData = npm.value("data").toObject();
+    QCOMPARE(npmData.value("name").toString(), QString("@vendor/example"));
+    const auto dependencies = npmData.value("declaredDependencies").toArray();
+    QCOMPARE(dependencies.size(), 2);
+    QJsonObject dependencyByName;
+    for (const auto &value : dependencies)
+        dependencyByName.insert(value.toObject().value("name").toString(), value);
+    QCOMPARE(dependencyByName.value("vision-core").toObject().value("requirement").toString(), QString("^2.1.0"));
+    QVERIFY(dependencyByName.value("gpu-backend").toObject().value("optional").toBool());
+    QVERIFY(!dependencyByName.contains("do-not-export"));
     gateway.dispatch("manifest-job", "profile", request("read_metadata", {
         {"scope", "software"}, {"relativePath", "envs/cv/module-profile.json"}}));
     const auto profile = results.last()[2].toJsonObject();
@@ -151,6 +169,234 @@ void LocalExecutionGatewayTest::researchScopeUsesConfiguredRootsAndExclusions() 
     QVERIFY(!results.last()[2].toJsonObject()["ok"].toBool());
     gateway.end();
     runtime.clearCredentials();
+}
+void LocalExecutionGatewayTest::researchFindsNestedComponentsByNameAndSuffix() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    QVERIFY(QDir(fixture.path()).mkpath("envs/cv/conda-meta"));
+    QVERIFY(QDir(fixture.path()).mkpath("envs/nlp/conda-meta"));
+    touch(fixture.filePath("Vision-Component.JSON"), "{}");
+    touch(fixture.filePath("envs/cv/conda-meta/vision-component.json"), "{}");
+    touch(fixture.filePath("envs/nlp/conda-meta/text-component.json"), "{}");
+    touch(fixture.filePath("envs/cv/vision-component.txt"), "{}");
+    AgentRuntime runtime;
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult);
+    QString error;
+    QVERIFY2(gateway.begin("find-job", {{"name", "Example"}}, fixture.path(), false, &error, true, false, true), qPrintable(error));
+
+    gateway.dispatch("find-job", "shallow", request("find_files", {
+        {"relativePath", "."}, {"name", "VISION-COMPONENT"}, {"suffix", "json"}, {"kind", "FILE"}, {"depth", 0}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+    const auto shallow = results.last()[2].toJsonObject();
+    QCOMPARE(shallow["code"].toString(), QString("RESEARCH_FILES_FOUND"));
+    QVERIFY(shallow["ok"].toBool());
+    const auto immediate = shallow["data"].toObject()["matches"].toArray();
+    QCOMPARE(immediate.size(), 1);
+    QCOMPARE(immediate.first().toObject()["relativePath"].toString(), QString("Vision-Component.JSON"));
+
+    gateway.dispatch("find-job", "deep", request("find_files", {
+        {"relativePath", "."}, {"name", "component"}, {"suffix", "JSON"}, {"kind", "FILE"}, {"depth", 5}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 2, 5000);
+    const auto deep = results.last()[2].toJsonObject();
+    QVERIFY(deep["ok"].toBool());
+    QVERIFY(deep["data"].toObject()["truncated"].isBool());
+    QVERIFY(!deep["data"].toObject()["truncated"].toBool());
+    QSet<QString> paths;
+    for (const auto &entry : deep["data"].toObject()["matches"].toArray()) {
+        QCOMPARE(entry.toObject()["type"].toString(), QString("FILE"));
+        paths.insert(entry.toObject()["relativePath"].toString());
+    }
+    const QSet<QString> expected{"Vision-Component.JSON", "envs/cv/conda-meta/vision-component.json",
+        "envs/nlp/conda-meta/text-component.json"};
+    QCOMPARE(paths, expected);
+    QVERIFY(!QJsonDocument(deep).toJson().contains(fixture.path().toUtf8()));
+
+    gateway.dispatch("find-job", "directory", request("find_files", {
+        {"relativePath", "envs"}, {"name", "conda-meta"}, {"kind", "DIRECTORY"}, {"depth", 2}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 3, 5000);
+    const auto directories = results.last()[2].toJsonObject();
+    QVERIFY(directories["ok"].toBool());
+    paths.clear();
+    for (const auto &entry : directories["data"].toObject()["matches"].toArray()) {
+        QCOMPARE(entry.toObject()["type"].toString(), QString("DIRECTORY"));
+        paths.insert(entry.toObject()["relativePath"].toString());
+    }
+    const QSet<QString> expectedDirectories{"envs/cv/conda-meta", "envs/nlp/conda-meta"};
+    QCOMPARE(paths, expectedDirectories);
+
+    gateway.dispatch("find-job", "empty", request("find_files", {
+        {"relativePath", "envs"}, {"name", "no-such-component"}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 4, 5000);
+    const auto empty = results.last()[2].toJsonObject();
+    QCOMPARE(empty["code"].toString(), QString("RESEARCH_FILES_FOUND"));
+    QVERIFY(empty["ok"].toBool());
+    QVERIFY(empty["data"].toObject()["matches"].toArray().isEmpty());
+
+    QVERIFY(QDir(fixture.path()).mkpath("envs/batch"));
+    for (int i = 0; i < 40; ++i)
+        touch(fixture.filePath(QString("envs/batch/component-%1.json").arg(i)), "{}");
+    gateway.dispatch("find-job", "truncated", request("find_files", {
+        {"relativePath", "envs/batch"}, {"name", "component"}, {"suffix", "json"}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 5, 5000);
+    const auto limited = results.last()[2].toJsonObject()["data"].toObject();
+    QVERIFY(limited["truncated"].toBool());
+    QVERIFY(!limited["matches"].toArray().isEmpty());
+    QVERIFY(limited["matches"].toArray().size() < 40);
+    gateway.end();
+}
+void LocalExecutionGatewayTest::researchFindRespectsExecutionAndPathBoundaries() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    for (const auto &folder : {"software", "external/allowed", "external/excluded/deeper",
+                              "external/secrets/inside", "external/.git", "outside"})
+        QVERIFY(QDir(fixture.path()).mkpath(QString::fromLatin1(folder)));
+    touch(fixture.filePath("external/allowed/plugin.json"), "{}");
+    touch(fixture.filePath("external/excluded/deeper/excluded-plugin.json"), "{}");
+    touch(fixture.filePath("external/secrets/inside/private-plugin.json"), "{}");
+    touch(fixture.filePath("external/.git/git-plugin.json"), "{}");
+    touch(fixture.filePath("outside/escaped-plugin.json"), "{}");
+    AgentRuntime runtime; runtime.setAuthorityState("STANDARD", "STANDARD", "USER", "ACTIVE");
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult), remote(&runtime, &AgentRuntime::sendAgentMessage);
+    QString error;
+    const QJsonObject configuration{{"roots", QJsonArray{fixture.filePath("external")}},
+        {"exclusions", QJsonArray{fixture.filePath("external/excluded")}}};
+#ifdef Q_OS_WIN
+    const auto oldProgramFiles = qgetenv("ProgramW6432");
+    const auto reset = qScopeGuard([&] {
+        if (oldProgramFiles.isNull()) qunsetenv("ProgramW6432"); else qputenv("ProgramW6432", oldProgramFiles);
+    });
+    QVERIFY(qputenv("ProgramW6432", fixture.path().toUtf8()));
+#endif
+    const auto softwareRoot = fixture.filePath("software");
+    QVERIFY2(gateway.begin("scoped-find", {{"name", "Example"}}, softwareRoot, false,
+        &error, true, false, true, configuration), qPrintable(error));
+    QVERIFY(gateway.researchScopes().contains("scan_1"));
+    gateway.dispatch("scoped-find", "allowed", request("find_files", {
+        {"scope", "scan_1"}, {"relativePath", "."}, {"suffix", "json"}, {"depth", 6}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+    const auto allowed = results.last()[2].toJsonObject();
+    QVERIFY(allowed["ok"].toBool());
+    const auto files = allowed["data"].toObject()["matches"].toArray();
+    QCOMPARE(files.size(), 1);
+    QCOMPARE(files.first().toObject()["relativePath"].toString(), QString("allowed/plugin.json"));
+    QVERIFY(!QJsonDocument(allowed).toJson().contains(fixture.path().toUtf8()));
+
+    const QList<QPair<QJsonObject, QString>> invalid{
+        {{{"scope", "scan_1"}, {"relativePath", "../outside"}, {"name", "plugin"}}, "TOOL_PATH_DENIED"},
+        {{{"scope", "scan_1"}, {"relativePath", "excluded"}, {"name", "plugin"}}, "TOOL_PATH_DENIED"},
+        {{{"scope", "scan_2"}, {"relativePath", "."}, {"name", "plugin"}}, "RESEARCH_SCOPE_UNAVAILABLE"},
+        {{{"scope", "scan_1"}, {"relativePath", "."}}, "TOOL_REQUEST_INVALID"},
+        {{{"scope", "scan_1"}, {"relativePath", "."}, {"name", "plugin"}, {"depth", 13}}, "TOOL_REQUEST_INVALID"},
+#ifdef Q_OS_WIN
+        {{{"scope", "program_files"}, {"relativePath", "."}, {"name", "plugin"}}, "TOOL_PATH_DENIED"},
+#endif
+    };
+    for (const auto &item : invalid) {
+        const auto count = results.count() + 1;
+        gateway.dispatch("scoped-find", QString("invalid-%1").arg(count), request("find_files", item.first));
+        QTRY_COMPARE_WITH_TIMEOUT(results.count(), count, 5000);
+        const auto rejected = results.last()[2].toJsonObject();
+        QVERIFY(!rejected["ok"].toBool());
+        QCOMPARE(rejected["code"].toString(), item.second);
+    }
+#ifdef Q_OS_WIN
+    const auto expectedCount = results.count() + 1;
+    gateway.dispatch("scoped-find", "shared-subtree", request("find_files", {
+        {"scope", "program_files"}, {"relativePath", "external"}, {"name", "plugin"}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), expectedCount, 5000);
+    const auto shared = results.last()[2].toJsonObject();
+    QVERIFY(shared["ok"].toBool());
+    const auto sharedFiles = shared["data"].toObject()["matches"].toArray();
+    QCOMPARE(sharedFiles.size(), 1);
+    QCOMPARE(sharedFiles.first().toObject()["relativePath"].toString(), QString("external/allowed/plugin.json"));
+#endif
+    const auto prior = results.count();
+    gateway.dispatch("scoped-find", "no-run", request("run_program", {
+        {"relativeExecutable", "anything.exe"}, {"arguments", QJsonArray{}}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), prior + 1, 5000);
+    QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("AUTOMATIC_METADATA_ONLY"));
+    gateway.end();
+    QVERIFY2(gateway.begin("manual-find", {{"name", "Example"}}, softwareRoot, false, &error), qPrintable(error));
+    gateway.dispatch("manual-find", "research-only", request("find_files", {
+        {"relativePath", "."}, {"name", "plugin"}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), prior + 2, 5000);
+    QVERIFY(!results.last()[2].toJsonObject()["ok"].toBool());
+    QCOMPARE(remote.count(), 0);
+    gateway.end();
+}
+void LocalExecutionGatewayTest::researchFindDoesNotFollowDirectoryLinks() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    QVERIFY(QDir(fixture.path()).mkpath("software"));
+    QVERIFY(QDir(fixture.path()).mkpath("outside"));
+    const auto link = fixture.filePath("software/alias");
+    const auto outside = fixture.filePath("outside");
+    touch(QDir(outside).filePath("external-plugin.json"), "{}");
+    touch(fixture.filePath("software/local-plugin.json"), "{}");
+#ifdef Q_OS_WIN
+    const auto wLink = QDir::toNativeSeparators(link);
+    const auto wOutside = QDir::toNativeSeparators(outside);
+    const auto from = reinterpret_cast<LPCWSTR>(wLink.utf16());
+    const auto to = reinterpret_cast<LPCWSTR>(wOutside.utf16());
+    if (!CreateSymbolicLinkW(from, to, SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2)
+        && !CreateSymbolicLinkW(from, to, SYMBOLIC_LINK_FLAG_DIRECTORY))
+        QSKIP("Creating a directory symbolic link requires Windows Developer Mode or the symlink privilege");
+    const auto removeLink = qScopeGuard([&] { RemoveDirectoryW(from); });
+#else
+    if (!QFile::link(outside, link)) QSKIP("Creating a directory symbolic link is unavailable");
+    const auto removeLink = qScopeGuard([&] { QFile::remove(link); });
+#endif
+    AgentRuntime runtime;
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult);
+    QString error;
+    QVERIFY2(gateway.begin("link-find", {{"name", "Example"}}, fixture.filePath("software"), false,
+        &error, true, false, true), qPrintable(error));
+    gateway.dispatch("link-find", "no-follow", request("find_files", {
+        {"relativePath", "."}, {"name", "plugin"}, {"depth", 4}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+    const auto found = results.last()[2].toJsonObject();
+    QVERIFY(found["ok"].toBool());
+    const auto matches = found["data"].toObject()["matches"].toArray();
+    QCOMPARE(matches.size(), 1);
+    QCOMPARE(matches.first().toObject()["relativePath"].toString(), QString("local-plugin.json"));
+    gateway.dispatch("link-find", "no-entry", request("find_files", {
+        {"relativePath", "alias"}, {"name", "plugin"}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 2, 5000);
+    QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("TOOL_PATH_DENIED"));
+    gateway.end();
+}
+void LocalExecutionGatewayTest::researchCheckCollectsBinaryMetadataWithoutRunning() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+#ifdef Q_OS_WIN
+    const auto source = qEnvironmentVariable("SystemRoot") + "/System32/whoami.exe";
+    const QString target("sample.exe");
+    const QString format("PE");
+#else
+    const QString source("/bin/echo");
+    const QString target("sample");
+    const QString format("ELF");
+#endif
+    QVERIFY(QFile::copy(source, fixture.filePath(target)));
+    AgentRuntime runtime;
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult), remote(&runtime, &AgentRuntime::sendAgentMessage);
+    QString error;
+    QVERIFY2(gateway.begin("metadata-check", {{"name", "Example"}}, fixture.path(), false, &error, true, false, true), qPrintable(error));
+    gateway.dispatch("metadata-check", "check", request("check_files", {{"paths", QJsonArray{target}}}));
+    QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+    const auto checked = results.last()[2].toJsonObject();
+    QVERIFY(checked["ok"].toBool());
+    const auto files = checked["data"].toObject()["files"].toArray();
+    QCOMPARE(files.size(), 1);
+    const auto observed = files.first().toObject();
+    QCOMPARE(observed["relativePath"].toString(), target);
+    QCOMPARE(observed["state"].toString(), QString("PRESENT"));
+    QCOMPARE(observed["binaryFormat"].toString(), format);
+    QVERIFY(observed["size"].toDouble() > 0);
+    QVERIFY(!observed["architecture"].toString().isEmpty());
+    QVERIFY(!QJsonDocument(checked).toJson().contains(fixture.path().toUtf8()));
+    QCOMPARE(remote.count(), 0);
+    gateway.end();
 }
 void LocalExecutionGatewayTest::readsMetadataAndRejectsEscapesSecretsAndUnknownTools() {
     QStandardPaths::setTestModeEnabled(true); QTemporaryDir fixture; QVERIFY(fixture.isValid());

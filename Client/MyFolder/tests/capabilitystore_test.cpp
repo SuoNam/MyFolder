@@ -15,6 +15,7 @@ private slots:
     void checksEntriesAfterSavingTheCapabilityTable();
     void reusesOnlyTheMatchingSoftwareExploration();
     void savesOnlyLocalResearchProofPaths();
+    void savesDeepResearchEvidenceForLaterVerification();
 };
 static auto flag(bool value = false) { return std::make_shared<std::atomic_bool>(value); }
 static QJsonObject context() { return {{"softwareId", "software-A"}, {"jobId", QUuid::createUuid().toString(QUuid::WithoutBraces)},
@@ -183,6 +184,34 @@ void CapabilityStoreTest::savesOnlyLocalResearchProofPaths() {
     QVERIFY(!QJsonDocument(previous).toJson().contains(confirmed.toUtf8()));
     summary.insert("researchSources", QJsonArray{QJsonObject{{"id", "w1"}, {"url", "file:///local"}, {"title", "Rejected"}}});
     QVERIFY(!CapabilityStore::saveAnalysis(db, context(), summary, events, flag())["ok"].toBool());
+}
+void CapabilityStoreTest::savesDeepResearchEvidenceForLaterVerification() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    const auto db = fixture.filePath("capabilities.sqlite");
+    const QJsonObject software{{"softwareId", "software-A"}, {"name", "Example"}, {"version", "1"}};
+    auto ctx = context();
+    ctx.insert("softwareFingerprint", CapabilityStore::softwareFingerprint(software));
+    const QString deepPath = "envs/vision/packages/manifest.json";
+    QJsonObject events;
+    for (int i = 1; i <= 16; ++i)
+        events.insert(QString("e%1").arg(i), QJsonObject{{"ok", false}, {"tool", "find_files"}, {"code", "TOOL_PATH_DENIED"}});
+    events.insert("e17", QJsonObject{{"ok", true}, {"tool", "find_files"}, {"code", "RESEARCH_FILES_FOUND"},
+        {"data", QJsonObject{{"scope", "scan_1"}, {"relativeDirectory", "envs"}, {"truncated", false},
+            {"matches", QJsonArray{QJsonObject{{"relativePath", deepPath}, {"type", "FILE"}},
+                QJsonObject{{"relativePath", fixture.filePath("do-not-export.txt")}, {"type", "FILE"}}}}}}});
+    auto summary = analysis();
+    auto row = summary.value("capabilities").toArray().first().toObject();
+    row.insert("evidenceIds", QJsonArray{"e17"});
+    summary.insert("capabilities", QJsonArray{row});
+    summary.insert("steps", 17);
+    QVERIFY(!CapabilityStore::saveAnalysis(db, ctx, summary, events, flag())["ok"].toBool());
+    ctx.insert("automatic", true);
+    const auto saved = CapabilityStore::saveAnalysis(db, ctx, summary, events, flag());
+    QVERIFY2(saved["ok"].toBool(), qPrintable(saved["error"].toString()));
+    const auto previous = QJsonDocument(CapabilityStore::previousExploration(db, saved, software)).toJson();
+    QVERIFY(previous.contains(deepPath.toUtf8()));
+    QVERIFY(!previous.contains("do-not-export"));
+    QVERIFY(!previous.contains(fixture.path().toUtf8()));
 }
 QTEST_GUILESS_MAIN(CapabilityStoreTest)
 #include "capabilitystore_test.moc"

@@ -232,7 +232,7 @@ Rectangle {
         }
         Text {
             Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.muted; font.pixelSize: 11
-            text: qsTr("AI 为每款软件选择调查方向，可检查安装目录及「软件发现」中已配置的扫描范围，并从 JSON/XML 清单提取软件元数据。不会向模型发送凭据或清单原文，也不会启动程序。联网搜索不可用时仍保留本机观察。模型调用可能产生费用；本机绝对路径只在此设备显示。")
+            text: qsTr("AI 可在安装目录和已配置的扫描范围内，按名称或后缀逐层定位组件，核对文件和清单，并根据线索继续调查。探索只读，不启动程序，也不会向模型发送凭据或清单原文。联网搜索不可用时仍保留本机观察。模型调用可能产生费用；本机绝对路径只在此设备显示。")
         }
         Text { text: qsTr("兼容 Chat Completions 的 API 根地址"); color: Theme.ink2; font.pixelSize: 12 }
         UiInput { id: endpoint; objectName: "aiModelEndpoint"; Layout.fillWidth: true; enabled: !root.controlsBusy; placeholderText: "https://example.com/v1 或 http://127.0.0.1:port/v1"; onTextChanged: root.dirty() }
@@ -309,9 +309,13 @@ Rectangle {
             UiInput { id: python; Layout.fillWidth: true; enabled: !root.busy; placeholderText: qsTr("留空使用内置 Worker；开发模式也可填写可信 Python 的绝对路径"); onTextChanged: root.dirty() }
             RowLayout {
                 Layout.fillWidth: true
-                Text { text: qsTr("工具步数"); color: Theme.ink2; font.pixelSize: 11 }
+                Text { text: qsTr("基础工具步数"); color: Theme.ink2; font.pixelSize: 11 }
                 SpinBox { id: steps; from: 1; to: 16; value: 8; enabled: !root.busy; onValueModified: root.dirty() }
                 Item { Layout.fillWidth: true }
+            }
+            Text {
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.ink2; font.pixelSize: 11
+                text: qsTr("自动调查环境、插件、模型或命令行组件时，可使用最多两倍的工具步数（上限 32）。手动探索仍使用基础步数。")
             }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }

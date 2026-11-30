@@ -236,6 +236,88 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(WorkerError):
             parse_plain_tool(request, "CHECK_AVAILABILITY", True)
 
+    def test_find_validates_bounded_relative_search_and_denies_other_stages(self):
+        request = 'FIND: {"path":"envs","scope":"scan_2","name":"conda-meta","kind":"DIRECTORY","depth":6}'
+        tool = parse_plain_tool(request, "EXPLORE", True, research=True, allow_find=True)
+        self.assertEqual(tool["tool"], "find_files")
+        self.assertEqual(tool["arguments"], {
+            "relativePath": "envs", "scope": "scan_2", "name": "conda-meta", "kind": "DIRECTORY", "depth": 6})
+        root = parse_plain_tool('FIND: {"path":".","suffix":"json","depth":0}', "EXPLORE", True, research=True, allow_find=True)
+        self.assertEqual(root["arguments"], {"relativePath": ".", "suffix": "json", "depth": 0})
+        for stage, opts in (("EXPLORE", {"research": True}), ("CHECK_AVAILABILITY", {})):
+            with self.subTest(stage=stage, opts=opts), self.assertRaises(WorkerError) as error:
+                parse_plain_tool(request, stage, True, **opts)
+            self.assertEqual(error.exception.code, "MODEL_TOOL_REQUEST_INVALID")
+        for reply in (
+            'FIND: {"path":"."}',
+            'FIND: {"path":"../outside","suffix":"json"}',
+            'FIND: {"path":"C:/outside","suffix":"json"}',
+            'FIND: {"path":".","name":"dir/component"}',
+            'FIND: {"path":".","name":" "}',
+            'FIND: {"path":".","suffix":".json"}',
+            'FIND: {"path":".","suffix":"exe","depth":13}',
+            'FIND: {"path":".","suffix":"exe","depth":true}',
+            'FIND: {"path":".","suffix":"exe","kind":"ANYTHING"}',
+            'FIND: {"path":".","suffix":"exe","scope":""}',
+            'FIND: {"path":".","suffix":"exe","accessToken":"test-only"}',
+        ):
+            with self.subTest(reply=reply), self.assertRaises(WorkerError) as error:
+                parse_plain_tool(reply, "EXPLORE", True, research=True, allow_find=True)
+            self.assertEqual(error.exception.code, "MODEL_TOOL_REQUEST_INVALID")
+
+    async def test_deep_research_finds_subcomponents_and_can_use_more_than_sixteen_steps(self):
+        for topic, cap in (("ENVIRONMENTS", 18), ("COMPONENTS", 2)):
+            with self.subTest(topic=topic):
+                job = self.job(kind="EXPLORE", automatic=True, plainDescription=True, researchSoftware=True,
+                               researchScopes=["scan_2"], budget={"maxSteps": 2, "complexMaxSteps": 18})
+                steps = []
+                root = "conda/envs/vision/conda-meta"
+
+                async def provider(request):
+                    if request.url.path == "/v1/tools/search":
+                        return httpx.Response(200, json={"results": [{
+                            "url": "https://docs.example.com/manifest", "title": "Example docs",
+                            "summary": "Environment manifests record their installed packages."}]})
+                    messages = json.loads(request.content)["messages"]
+                    payload = json.loads(messages[1]["content"])
+                    if "kind" not in payload:
+                        answer = topic
+                    else:
+                        n = len(payload["toolResults"])
+                        self.assertEqual(payload["toolBudget"]["fixedStepLimit"], cap)
+                        self.assertEqual(payload["toolBudget"]["remainingToolCalls"], cap - n)
+                        self.assertEqual(payload["canList"], n < cap)
+                        if n == 0:
+                            answer = 'FIND: {"path":"conda","scope":"scan_2","name":"conda-meta","kind":"DIRECTORY","depth":8}'
+                        elif n == 1:
+                            findings = json.loads(payload["toolResults"][0]["result"])
+                            self.assertEqual(findings["matches"][0]["relativePath"], root)
+                            self.assertNotIn("NO-PATH-LEAK", messages[1]["content"])
+                            answer = f'READ_METADATA: {{"path":"{root}/opencv.json","scope":"scan_2"}}'
+                        elif n < cap:
+                            answer = f'CHECK: {{"scope":"scan_2","paths":["{root}/package-{n}.json"]}}'
+                        else:
+                            answer = f"发现独立环境 [e1]，核对清单中的实际 OpenCV 版本 [e2]。\n也检查了末尾组件 [e{cap}]。"
+                    return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+                async def tool(name, args, _):
+                    self.assertEqual(args["scope"], "scan_2")
+                    steps.append(name)
+                    if name == "find_files":
+                        return {"ok": True, "request": "NO-PATH-LEAK", "data": {"scope": "scan_2", "matches": [
+                            {"relativePath": root, "type": "DIRECTORY"}], "truncated": False}}
+                    if name == "read_metadata":
+                        self.assertEqual(args["relativePath"], f"{root}/opencv.json")
+                        return {"ok": True, "data": {"name": "opencv", "version": "4.10.0"}}
+                    self.assertTrue(args["paths"][0].startswith(f"{root}/"))
+                    return {"ok": True, "data": {"files": [{"relativePath": args["paths"][0], "state": "PRESENT"}]}}
+
+                result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _: None).run()
+                self.assertEqual(steps, ["find_files", "read_metadata"] + ["check_files"] * (cap - 2))
+                self.assertEqual(result["steps"], cap)
+                self.assertEqual(result["capabilities"][0]["availability"], "UNKNOWN")
+                self.assertEqual(result["capabilities"][0]["evidenceIds"], ["e1", "e2"] + ([f"e{cap}"] if cap > 2 else []))
+
     async def test_research_search_failure_never_falls_back_to_model_guess(self):
         job = self.job(kind="IDENTIFY", automatic=True, plainDescription=True, researchSoftware=True)
         paths = []

@@ -5,6 +5,8 @@
 #include <QJsonObject>
 #include <QSet>
 #include <QStringList>
+#include <atomic>
+#include <memory>
 
 class LocalExecutionGateway : public QObject {
     Q_OBJECT
@@ -45,6 +47,7 @@ private:
     QHash<QString, QString> m_researchRoots;
     QStringList m_researchExclusions;
     QHash<QString, Task> m_tasks;
+    std::shared_ptr<std::atomic_bool> m_findCancel;
     QSet<QString> m_seenCorrelations;
     QJsonObject m_evidence;
     QJsonObject m_approval;

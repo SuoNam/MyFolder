@@ -33,7 +33,8 @@ class ModelConfig(StrictModel):
 
 
 class Budget(StrictModel):
-    maxSteps: int = Field(default=8, ge=1, le=16)
+    maxSteps: int = Field(default=8, ge=1, le=32)
+    complexMaxSteps: int | None = Field(default=None, ge=1, le=32)
     maxDurationMs: int | None = Field(default=None, ge=1000, le=300000)  # Only connection diagnostics use an absolute deadline.
     maxTokens: int | None = Field(default=None, ge=512, le=100000)  # Legacy IPC field; not enforced.
     maxOutputTokens: int | None = Field(default=None, ge=128, le=4096)  # Legacy IPC field; not enforced.
@@ -60,7 +61,7 @@ class Job(StrictModel):
 
 class ToolDecision(StrictModel):
     action: Literal["tool"]
-    tool: Literal["list_files", "read_text", "run_entry", "run_program", "check_files", "read_metadata"]
+    tool: Literal["list_files", "read_text", "run_entry", "run_program", "check_files", "read_metadata", "find_files"]
     arguments: dict[str, Any]
     reason: str = Field(min_length=1, max_length=1024)
 

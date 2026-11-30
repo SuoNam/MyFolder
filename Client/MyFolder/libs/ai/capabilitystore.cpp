@@ -16,6 +16,9 @@
 #include <stdexcept>
 
 namespace {
+constexpr int kAutomaticResearchProofs = 32;
+constexpr int kOrdinaryAnalysisProofs = 16;
+constexpr int kMaximumAnalysisProfileBytes = 32 * 1024;
 QByteArray encode(const QJsonObject &value) { return QJsonDocument(value).toJson(QJsonDocument::Compact); }
 QString hash(const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); }
 QJsonObject failure(const QString &error) { return {{"ok", false}, {"error", error}}; }
@@ -71,7 +74,7 @@ QJsonObject read(Connection &connection) {
     if (!query.exec("SELECT data FROM cap_analysis ORDER BY updated_at DESC LIMIT 501")) throw std::runtime_error("读取软件分析失败");
     while (query.next()) {
         const auto bytes = query.value(0).toByteArray();
-        if (analyses.size() >= 500 || bytes.size() > 32 * 1024) throw std::runtime_error("软件分析超过读取预算");
+        if (analyses.size() >= 500 || bytes.size() > kMaximumAnalysisProfileBytes) throw std::runtime_error("软件分析超过读取预算");
         const auto row = QJsonDocument::fromJson(bytes).object(); if (row.isEmpty()) throw std::runtime_error("软件分析损坏"); analyses.append(row);
     }
     if (!query.exec("SELECT data FROM cap_meta WHERE key='observedAt'")) throw std::runtime_error("读取能力表时间失败");
@@ -177,7 +180,7 @@ void validate(const QJsonObject &context, const QJsonObject &analysis, const QJs
 }
 QJsonArray checkedResearchPaths(const QJsonObject &proofs) {
     QJsonArray files; QSet<QString> seen;
-    for (int i = 1; i <= 16; ++i) {
+    for (int i = 1; i <= kAutomaticResearchProofs; ++i) {
         const auto proof = proofs.value(QString("e%1").arg(i)).toObject();
         if (!proof.value("ok").toBool() || proof.value("tool").toString() != "check_files"
             || proof.value("code").toString() != "RESEARCH_FILES_CHECKED") continue;
@@ -202,7 +205,7 @@ QJsonArray checkedResearchPaths(const QJsonObject &proofs) {
 }
 QJsonArray relativeResearchObservations(const QJsonObject &proofs) {
     QJsonArray files; QSet<QString> seen;
-    for (int i = 1; i <= 16; ++i) {
+    for (int i = 1; i <= kAutomaticResearchProofs; ++i) {
         const auto proof = proofs.value(QString("e%1").arg(i)).toObject();
         if (!proof.value("ok").toBool() || proof.value("tool").toString() != "check_files"
             || proof.value("code").toString() != "RESEARCH_FILES_CHECKED") continue;
@@ -216,17 +219,50 @@ QJsonArray relativeResearchObservations(const QJsonObject &proofs) {
                 || QDir::isAbsolutePath(rel) || rel.contains(':') || rel.contains('\\') || rel.split('/').contains("..")) continue;
             const auto key = scope + ':' + rel;
             if (seen.contains(key)) continue;
+            QJsonObject summary{{"scope", scope}, {"relativePath", rel}};
+            const auto size = fact.value("size");
+            if (size.isDouble() && size.toDouble() >= 0) summary.insert("size", size);
+            for (const auto &key : {"headerState", "architecture", "fileVersion", "binaryFormat", "binaryKind"}) {
+                const auto field = fact.value(key).toString();
+                if (!field.isEmpty()) summary.insert(key, modelContextText(field, 96));
+            }
             QJsonArray next = files;
-            next.append(QJsonObject{{"scope", scope}, {"relativePath", rel}});
+            next.append(summary);
             if (files.size() >= 8 || encode(QJsonObject{{"files", next}}).size() > 1800) return files;
             files = next; seen.insert(key);
         }
     }
     return files;
 }
+QJsonArray foundResearchObservations(const QJsonObject &proofs) {
+    QJsonArray matches; QSet<QString> seen;
+    for (int i = 1; i <= kAutomaticResearchProofs; ++i) {
+        const auto proof = proofs.value(QString("e%1").arg(i)).toObject();
+        if (!proof.value("ok").toBool() || proof.value("tool").toString() != "find_files"
+            || proof.value("code").toString() != "RESEARCH_FILES_FOUND") continue;
+        const auto data = proof.value("data").toObject();
+        const auto scope = data.value("scope").toString();
+        if (!knownResearchScope(scope)) continue;
+        for (const auto &value : data.value("matches").toArray()) {
+            const auto item = value.toObject();
+            const auto path = item.value("relativePath").toString();
+            const auto type = item.value("type").toString();
+            if (path.isEmpty() || path.size() > 256 || QDir::isAbsolutePath(path) || path.contains(':')
+                || path.contains('\\') || path.contains(QChar::Null) || path.split('/').contains("..")
+                || (type != "FILE" && type != "DIRECTORY")) continue;
+            const auto key = scope + ':' + path;
+            if (seen.contains(key)) continue;
+            QJsonArray next = matches;
+            next.append(QJsonObject{{"scope", scope}, {"relativePath", path}, {"type", type}});
+            if (matches.size() >= 12 || encode(QJsonObject{{"matches", next}}).size() > 2500) return matches;
+            matches = next; seen.insert(key);
+        }
+    }
+    return matches;
+}
 QJsonArray manifestObservations(const QJsonObject &proofs) {
     QJsonArray observed;
-    for (int i = 1; i <= 16; ++i) {
+    for (int i = 1; i <= kAutomaticResearchProofs; ++i) {
         const auto proof = proofs.value(QString("e%1").arg(i)).toObject();
         if (!proof.value("ok").toBool() || proof.value("tool").toString() != "read_metadata"
             || proof.value("code").toString() != "RESEARCH_METADATA_READ") continue;
@@ -328,6 +364,8 @@ QJsonObject CapabilityStore::previousExploration(const QString &path, const QJso
     context.insert("observedStructure", directories);
     const auto verifiedFiles = profile.value("verifiedFileObservations").toArray();
     if (!verifiedFiles.isEmpty()) context.insert("verifiedFiles", verifiedFiles);
+    const auto foundFiles = profile.value("foundFileObservations").toArray();
+    if (!foundFiles.isEmpty()) context.insert("foundFiles", foundFiles);
     const auto manifests = profile.value("manifestObservations").toArray();
     if (!manifests.isEmpty()) context.insert("observedMetadata", manifests);
     return context;
@@ -371,7 +409,9 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
     try {
         validate(context, analysis, proofs);
         const auto jobId = context.value("jobId").toString(), softwareId = context.value("softwareId").toString();
-        if (QUuid(jobId).isNull() || proofs.size() > 16) throw std::runtime_error("分析任务或证据数量无效");
+        const bool automaticResearch = context.value("automatic").toBool() && context.value("kind").toString() == "EXPLORE";
+        if (QUuid(jobId).isNull() || proofs.size() > (automaticResearch ? kAutomaticResearchProofs : kOrdinaryAnalysisProofs))
+            throw std::runtime_error("分析任务或证据数量无效");
         const auto at = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         const auto sources = researchSources(analysis);
         const auto keyPaths = checkedResearchPaths(proofs);
@@ -391,7 +431,15 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
             profile.insert("keyFilePaths", keyPaths);
             profile.insert("verifiedFileObservations", relativeResearchObservations(proofs));
         }
-        if (encode(profile).size() > 32 * 1024) throw std::runtime_error("软件分析摘要超过保存上限");
+        if (context.value("shareToolOutput").toBool()) {
+            const auto files = foundResearchObservations(proofs);
+            if (!files.isEmpty()) {
+                auto expanded = profile;
+                expanded.insert("foundFileObservations", files);
+                if (encode(expanded).size() <= kMaximumAnalysisProfileBytes) profile = std::move(expanded);
+            }
+        }
+        if (encode(profile).size() > kMaximumAnalysisProfileBytes) throw std::runtime_error("软件分析摘要超过保存上限");
         Connection connection(path); if (!connection.db.transaction()) throw std::runtime_error("无法开始能力表事务");
         QSqlQuery query(connection.db);
         query.prepare("INSERT OR REPLACE INTO cap_analysis(software_id,data,updated_at) VALUES(?,?,?)");

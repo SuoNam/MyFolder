@@ -68,10 +68,13 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
     QVERIFY(!id.isEmpty() && !secondId.isEmpty());
     QTcpServer server; QVERIFY(server.listen(QHostAddress::LocalHost)); int calls = 0, searches = 0;
     bool failNextSearch = false;
+    bool deepFindReachedWorker = false;
+    int automaticExplorationBudget = 0;
     QJsonValue firstResearchTimeMs(QJsonValue::Undefined);
     connect(&server, &QTcpServer::newConnection, this, [&] {
         auto socket = server.nextPendingConnection(); socket->setParent(&server);
-        connect(socket, &QTcpSocket::readyRead, this, [socket, &calls, &searches, &firstResearchTimeMs, &failNextSearch] {
+        connect(socket, &QTcpSocket::readyRead, this, [socket, &calls, &searches, &firstResearchTimeMs, &failNextSearch,
+                &deepFindReachedWorker, &automaticExplorationBudget] {
             auto buffer = socket->property("buffer").toByteArray() + socket->readAll(); socket->setProperty("buffer", buffer);
             const auto end = buffer.indexOf("\r\n\r\n"); if (end < 0 || socket->property("done").toBool()) return;
             int length = 0; for (const auto &line : buffer.left(end).split('\n')) if (line.toLower().startsWith("content-length:")) length = line.mid(15).trimmed().toInt();
@@ -98,15 +101,28 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
             const auto messages = QJsonDocument::fromJson(buffer.mid(end + 4)).object().value("messages").toArray();
             const auto input = messages.size() > 1 ? QJsonDocument::fromJson(messages.at(1).toObject().value("content").toString().toUtf8()).object() : QJsonObject{};
             if (messages.first().toObject().value("content").toString().contains("只回复一个主题标识")) {
-                send({{"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", "COMPONENTS"}}}}}}});
+                send({{"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", "ENVIRONMENTS"}}}}}}});
                 return;
             }
             if (input.contains("webSources")) {
                 if (firstResearchTimeMs.isUndefined())
                     firstResearchTimeMs = input.value("toolBudget").toObject().value("remainingTimeMs");
                 const auto evidence = input.value("toolResults").toArray();
+                const auto scopes = input.value("researchScopes").toArray();
+                if (input.value("kind").toString() == "EXPLORE") {
+                    automaticExplorationBudget = input.value("toolBudget").toObject().value("fixedStepLimit").toInt();
+                    for (const auto &value : evidence) {
+                        const auto fact = value.toObject();
+                        const auto data = QJsonDocument::fromJson(fact.value("result").toString().toUtf8()).object();
+                        deepFindReachedWorker |= fact.value("tool") == "find_files" && fact.value("ok").toBool()
+                            && data.value("scope") == "scan_1" && data.value("matches").toArray().size() == 1
+                            && data.value("matches").toArray().first().toObject().value("relativePath") == "Example.exe";
+                    }
+                }
                 const QString answer = input.value("kind").toString() == "EXPLORE" && evidence.isEmpty()
-                    ? input.value("researchScopes").toArray().contains("software") ? QStringLiteral("CHECK: [\"Example.exe\",\"Another.exe\"]")
+                    ? scopes.contains("scan_1")
+                        ? QStringLiteral("FIND: {\"scope\":\"scan_1\",\"path\":\".\",\"name\":\"Example\",\"suffix\":\"exe\",\"depth\":2}")
+                      : scopes.contains("software") ? QStringLiteral("CHECK: [\"Example.exe\",\"Another.exe\"]")
                         : QStringLiteral("LIST: {\"scope\":\"program_files\",\"path\":\"Example\"}")
                     : input.value("webResearchStatus").toString() == "UNAVAILABLE"
                         ? QStringLiteral("本机已核对程序文件，尚未验证运行 [e1]。")
@@ -180,6 +196,8 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
     QTRY_VERIFY_WITH_TIMEOUT(calls > 4, 20000);
     QTRY_VERIFY_WITH_TIMEOUT(searches > 0, 20000);
     QTRY_VERIFY_WITH_TIMEOUT(firstResearchTimeMs.isNull(), 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(deepFindReachedWorker, 20000);
+    QCOMPARE(automaticExplorationBudget, 16); // Ordinary 8-step setting; complex topic can continue beyond it.
     QTRY_VERIFY_WITH_TIMEOUT(service.status().value("lastJob").toObject().value("state").toString() == "SUCCEEDED"
         && service.status().value("lastJob").toObject().value("jobId").toString() !=
            service.status().value("batch").toObject().value("results").toArray().last().toObject().value("jobId").toString(), 20000);

@@ -2,14 +2,19 @@
 #include "../perception/scopedscanner.h"
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFile>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QQueue>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QUuid>
 #include <QXmlStreamReader>
+#include <QtConcurrentRun>
 #include <QtEndian>
 #include <utility>
 #ifdef Q_OS_WIN
@@ -60,6 +65,68 @@ bool localPath(const QString &path) {
     return true;
 #endif
 }
+struct ResearchFind {
+    QString root, start, scope, name, suffix, kind;
+    QStringList exclusions;
+    int depth;
+};
+
+QJsonObject findUnderScope(const ResearchFind &query, const std::shared_ptr<std::atomic_bool> &cancelled) {
+    struct Directory { QString path; int depth; };
+    constexpr int maxInspected = 5000;
+    constexpr int maxMillis = 1500;
+    constexpr qsizetype maxMatches = 24;
+    constexpr qsizetype maxMatchBytes = 2200;
+    QElapsedTimer timer;
+    timer.start();
+    QQueue<Directory> pending;
+    pending.enqueue({query.start, 0});
+    QJsonArray matches;
+    qsizetype matchBytes = 0;
+    int inspected = 0;
+    bool truncated = false;
+    const QDir scopeRoot(query.root);
+    const auto stopped = [&] {
+        return cancelled->load(std::memory_order_relaxed) || inspected >= maxInspected || timer.elapsed() >= maxMillis;
+    };
+    while (!pending.isEmpty() && !truncated) {
+        if (stopped()) { truncated = true; break; }
+        const auto dir = pending.dequeue();
+        // Check again as the directory may have changed since it was queued.
+        if (ScopedScanner::isLinkedPath(dir.path) || !samePath(dir.path, QFileInfo(dir.path).canonicalFilePath())) continue;
+        QDirIterator it(dir.path, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDirIterator::NoIteratorFlags);
+        while (it.hasNext()) {
+            if (stopped()) { truncated = true; break; }
+            it.next();
+            ++inspected;
+            const auto entry = it.fileInfo();
+            if (!entry.isFile() && !entry.isDir()) continue;
+            const auto path = QDir::fromNativeSeparators(entry.absoluteFilePath());
+            if (!within(path, query.root) || researchPrivate(path) || entry.isHidden() || entry.isSymLink()) continue;
+            bool excluded = false;
+            for (const auto &prefix : query.exclusions)
+                if (within(path, prefix)) { excluded = true; break; }
+            if (excluded || ScopedScanner::isLinkedPath(path)) continue;
+            const auto relative = scopeRoot.relativeFilePath(path);
+            if (relative.isEmpty() || relative.size() > 512 || relative.contains(':') || relative.contains('\\')) continue;
+            if (entry.isDir() && dir.depth < query.depth) pending.enqueue({path, dir.depth + 1});
+            if ((query.kind == "FILE" && !entry.isFile()) || (query.kind == "DIRECTORY" && !entry.isDir())
+                || (!query.name.isEmpty() && !entry.fileName().contains(query.name, Qt::CaseInsensitive))
+                || (!query.suffix.isEmpty() && (!entry.isFile() || entry.suffix().compare(query.suffix, Qt::CaseInsensitive) != 0))) continue;
+            QJsonObject item{{"relativePath", relative}, {"type", entry.isDir() ? "DIRECTORY" : "FILE"}};
+            if (entry.isFile()) item.insert("size", entry.size());
+            const auto itemBytes = QJsonDocument(item).toJson(QJsonDocument::Compact).size() + 1;
+            if (matches.size() >= maxMatches || matchBytes + itemBytes > maxMatchBytes) {
+                truncated = true; break;
+            }
+            matches.append(item);
+            matchBytes += itemBytes;
+        }
+    }
+    return {{"scope", query.scope}, {"relativeDirectory", scopeRoot.relativeFilePath(query.start)},
+            {"depthLimit", query.depth}, {"matchCount", matches.size()}, {"inspectedEntries", inspected},
+            {"matches", matches}, {"truncated", truncated}};
+}
 const QStringList &manifestFields() {
     static const QStringList keys{"name", "id", "version", "build", "buildNumber", "architecture",
                                   "processorArchitecture", "platform", "type"};
@@ -102,6 +169,44 @@ QJsonObject projectJsonManifest(const QJsonObject &object) {
     for (const auto &key : {"metadata", "package", "plugin", "extension", "model", "environment"}) {
         const auto fields = manifestFieldsFrom(object.value(key).toObject());
         if (!fields.isEmpty()) record(QString::fromLatin1(key), fields);
+    }
+    // Declared dependencies are useful exploration leads. Keep only names and
+    // ordinary version requirements, never URLs, paths or arbitrary config.
+    static const QRegularExpression packageId(R"(\A(?:@[A-Za-z0-9._-]{1,48}/)?[A-Za-z0-9][A-Za-z0-9._+-]{0,95}\z)");
+    static const QRegularExpression requirementPattern(R"(\A[A-Za-z0-9 .,_+!~^*<>=|&-]{1,72}\z)");
+    QJsonArray dependencies;
+    QSet<QString> dependencyNames;
+    const auto addDependency = [&](const QString &name, const QString &requirement, bool optional) {
+        if (!packageId.match(name).hasMatch() || dependencyNames.contains(name)
+            || (!requirement.isEmpty() && !requirementPattern.match(requirement).hasMatch())) return;
+        if (dependencies.size() >= 12) { result.insert("metadataTruncated", true); return; }
+        QJsonObject row{{"name", name}};
+        if (!requirement.isEmpty()) row.insert("requirement", requirement);
+        if (optional) row.insert("optional", true);
+        auto next = dependencies; next.append(row);
+        if (record("declaredDependencies", next)) {
+            dependencies = std::move(next); dependencyNames.insert(name);
+        }
+    };
+    for (const auto &key : {"dependencies", "depends", "optionalDependencies"}) {
+        const auto value = object.value(key);
+        const auto optional = QString::fromLatin1(key) == "optionalDependencies";
+        if (value.isObject()) {
+            const auto entries = value.toObject();
+            int examined = 0;
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (examined++ >= 64) { result.insert("metadataTruncated", true); break; }
+                if (it.value().isString()) addDependency(it.key(), it.value().toString(), optional);
+            }
+        } else if (value.isArray()) {
+            const auto entries = value.toArray();
+            if (entries.size() > 64) result.insert("metadataTruncated", true);
+            for (qsizetype i = 0; i < qMin<qsizetype>(entries.size(), 64); ++i) {
+                const auto entry = entries.at(i).toString();
+                const auto space = entry.indexOf(' ');
+                addDependency(space < 0 ? entry : entry.left(space), space < 0 ? QString() : entry.mid(space + 1).trimmed(), optional);
+            }
+        }
     }
     for (const auto &key : {"components", "plugins", "extensions", "models", "environments"}) {
         const auto entries = object.value(key).toArray();
@@ -312,6 +417,12 @@ QJsonObject LocalExecutionGateway::inspectHealthFile(const QString &path, bool r
     if (state == "PRESENT" && QStringList{"exe", "dll"}.contains(info.suffix().toLower())) {
         QFile file(path);
         if (file.open(QIODevice::ReadOnly)) {
+            const auto kind = peKind(file);
+            if (kind != PeKind::Invalid) {
+                fact.insert("binaryFormat", "PE");
+                fact.insert("binaryKind", kind == PeKind::Console ? "CONSOLE" : "GUI_OR_LIBRARY");
+            }
+            file.seek(0);
             const auto header = file.read(64);
             if (header.size() == 64 && file.seek(qFromLittleEndian<quint32>(header.constData() + 0x3c) + quint64(4))) {
                 const auto machine = file.read(2);
@@ -334,6 +445,30 @@ QJsonObject LocalExecutionGateway::inspectHealthFile(const QString &path, bool r
                 if (value.dwSignature == 0xFEEF04BD)
                     fact.insert("fileVersion", QString("%1.%2.%3.%4").arg(HIWORD(value.dwFileVersionMS)).arg(LOWORD(value.dwFileVersionMS))
                         .arg(HIWORD(value.dwFileVersionLS)).arg(LOWORD(value.dwFileVersionLS)));
+            }
+        }
+    }
+#elif defined(Q_OS_LINUX)
+    if (state == "PRESENT" && (info.isExecutable() || info.suffix() == "so" || info.fileName().contains(".so."))) {
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly)) {
+            const auto head = file.read(20);
+            if (head.size() == 20 && head.startsWith("\x7f""ELF") && (head[4] == 1 || head[4] == 2)
+                && (head[5] == 1 || head[5] == 2)) {
+                const auto read16 = [&head](int offset) {
+                    return head[5] == 1 ? qFromLittleEndian<quint16>(head.constData() + offset)
+                                        : qFromBigEndian<quint16>(head.constData() + offset);
+                };
+                fact.insert("binaryFormat", "ELF");
+                const auto type = read16(16);
+                if (type == 2) fact.insert("binaryKind", "EXECUTABLE");
+                if (type == 3) fact.insert("binaryKind", "SHARED_OR_POSITION_INDEPENDENT");
+                const auto machine = read16(18);
+                if (machine == 3) fact.insert("architecture", "x86");
+                if (machine == 62) fact.insert("architecture", "x64");
+                if (machine == 40) fact.insert("architecture", "arm");
+                if (machine == 183) fact.insert("architecture", "arm64");
+                if (machine == 243) fact.insert("architecture", head[4] == 2 ? "riscv64" : "riscv32");
             }
         }
     }
@@ -362,13 +497,65 @@ void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correl
     Task task{jobId, correlationId, QString("e%1").arg(++m_toolCount), request.value("tool").toString()};
     task.request = request;
     auto reject = [&](const QString &code, const QString &message) { complete(task, {{"state", "FAILED"}, {"code", code}, {"message", message}}); };
-    if ((!m_healthProbe && m_toolCount > 16) || request.size() > 3 || !request.value("arguments").isObject() || !request.value("reason").isString()
+    if ((!m_healthProbe && m_toolCount > (m_softwareResearch ? 32 : 16)) || request.size() > 3 || !request.value("arguments").isObject() || !request.value("reason").isString()
             || request.value("reason").toString().size() > 1024) { reject("TOOL_REQUEST_INVALID", tr("工具参数或预算无效")); return; }
     for (auto it = request.begin(); it != request.end(); ++it) if (!QStringList{"tool", "arguments", "reason"}.contains(it.key())) { reject("TOOL_REQUEST_INVALID", tr("工具请求包含未知字段")); return; }
     const auto arguments = request.value("arguments").toObject();
     if (m_metadataOnly && task.tool != "list_files"
-        && !(m_softwareResearch && (task.tool == "check_files" || task.tool == "read_metadata"))) {
-        reject("AUTOMATIC_METADATA_ONLY", tr("自动探索只观察目录、核对文件和读取受控清单元数据，不读取正文或执行程序")); return;
+        && !(m_softwareResearch && (task.tool == "find_files" || task.tool == "check_files" || task.tool == "read_metadata"))) {
+        reject("AUTOMATIC_METADATA_ONLY", tr("自动探索只查看和搜索目录、核对文件及读取清单元数据，不读取正文或执行程序")); return;
+    }
+    if (m_softwareResearch && task.tool == "find_files") {
+        const QStringList allowed{"relativePath", "scope", "name", "suffix", "kind", "depth"};
+        for (auto it = arguments.begin(); it != arguments.end(); ++it) {
+            if (!allowed.contains(it.key()) || (it.key() != "depth" && !it.value().isString())) {
+                reject("TOOL_REQUEST_INVALID", tr("目录搜索包含未知字段或错误类型")); return;
+            }
+        }
+        const auto relative = QDir::fromNativeSeparators(arguments.value("relativePath").toString());
+        const auto scope = arguments.value("scope").toString("software");
+        const auto name = arguments.value("name").toString();
+        const auto suffix = arguments.value("suffix").toString();
+        const auto kind = arguments.value("kind").toString("ANY");
+        const auto rawDepth = arguments.value("depth").toDouble(arguments.contains("depth") ? -1 : 5);
+        static const QRegularExpression validSuffix(R"(\A[A-Za-z0-9]{1,16}\z)");
+        static const QRegularExpression invalidName(R"([\\/:[:cntrl:]])");
+        if (relative.isEmpty() || (name.isEmpty() && suffix.isEmpty())
+            || (arguments.contains("name") && (name.trimmed().isEmpty() || name.size() > 128 || invalidName.match(name).hasMatch()))
+            || (arguments.contains("suffix") && !validSuffix.match(suffix).hasMatch())
+            || !QStringList{"ANY", "FILE", "DIRECTORY"}.contains(kind)
+            || rawDepth < 0.0 || rawDepth > 12.0 || rawDepth != int(rawDepth)) {
+            reject("TOOL_REQUEST_INVALID", tr("请指定相对路径及文件名片段或后缀，搜索深度为 0 到 12")); return;
+        }
+        const auto root = researchRoot(scope);
+        if (root.isEmpty()) { reject("RESEARCH_SCOPE_UNAVAILABLE", tr("这个目录范围在本机不可用")); return; }
+        if (relative.split('/').contains("..") || (scope != "software" && !m_researchRoots.contains(scope) && QDir::cleanPath(relative) == ".")) {
+            reject("TOOL_PATH_DENIED", tr("请选择范围内与当前软件相关的子目录")); return;
+        }
+        QString error;
+        const auto start = resolve(relative, true, &error, root);
+        if (start.isEmpty() || !localPath(start)) {
+            reject("TOOL_PATH_DENIED", tr("目录不存在、越界或不是允许搜索的本机目录")); return;
+        }
+        const ResearchFind query{root, start, scope, name, suffix, kind, m_researchExclusions, int(rawDepth)};
+        const auto cancelled = std::make_shared<std::atomic_bool>(false);
+        m_findCancel = cancelled;
+        task.taskId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        m_tasks.insert(task.taskId, task);
+        auto *watcher = new QFutureWatcher<QJsonObject>(this);
+        connect(watcher, &QFutureWatcher<QJsonObject>::finished, this, [this, watcher, task, cancelled] {
+            watcher->deleteLater();
+            if (m_findCancel != cancelled) return;
+            m_findCancel.reset();
+            m_tasks.remove(task.taskId);
+            if (!m_cancelling && m_jobId == task.jobId) {
+                complete(task, {{"state", "SUCCEEDED"}, {"code", "RESEARCH_FILES_FOUND"}, {"data", watcher->result()}});
+            }
+            emit statusChanged(status());
+        });
+        watcher->setFuture(QtConcurrent::run([query, cancelled] { return findUnderScope(query, cancelled); }));
+        emit statusChanged(status());
+        return;
     }
     if (m_healthProbe && task.tool == "check_files") {
         if (!arguments.value("paths").isArray() || arguments.size() != (arguments.contains("scope") ? 2 : 1)
@@ -471,8 +658,17 @@ void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correl
             const auto resolved = resolve(relative, false, &error, root);
             const auto name = QDir::cleanPath(relative);
             const auto present = !resolved.isEmpty() && localPath(resolved);
-            if (name.size() <= 1024 && !QDir::isAbsolutePath(name) && !name.contains(':'))
-                files.append(QJsonObject{{"relativePath", name}, {"state", present ? "PRESENT" : "NOT_VERIFIED"}});
+            if (name.size() <= 1024 && !QDir::isAbsolutePath(name) && !name.contains(':')) {
+                QJsonObject fact{{"relativePath", name}, {"state", present ? "PRESENT" : "NOT_VERIFIED"}};
+                if (present) {
+                    fact.insert("size", QFileInfo(resolved).size());
+                    const auto detail = inspectHealthFile(resolved, false);
+                    if (detail.contains("state")) fact.insert("headerState", detail.value("state"));
+                    for (const auto &key : {"architecture", "fileVersion", "binaryFormat", "binaryKind"})
+                        if (detail.contains(key)) fact.insert(QString::fromLatin1(key), detail.value(key));
+                }
+                files.append(fact);
+            }
             if (present) verified.append(resolved);
         }
         complete(task, {{"state", "SUCCEEDED"}, {"code", "RESEARCH_FILES_CHECKED"},
@@ -669,6 +865,10 @@ void LocalExecutionGateway::complete(const Task &task, const QJsonObject &event)
 }
 void LocalExecutionGateway::cancel() {
     m_cancelling = true; m_approval = {};
+    if (m_findCancel) {
+        m_findCancel->store(true, std::memory_order_relaxed);
+        m_findCancel.reset();
+    }
     for (const auto &id : m_tasks.keys()) {
         if (m_runtime->ownsLocalTask(id)) m_runtime->cancelTask(id);
         else m_tasks.remove(id); // Identity changes may already have retired the old Runtime tasks.
