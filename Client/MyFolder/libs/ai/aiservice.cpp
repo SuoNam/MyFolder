@@ -1,4 +1,5 @@
 #include "aiservice.h"
+#include "automaticresearchpolicy.h"
 #include "capabilitystore.h"
 #include "../secure-ipc/securecredentialstore.h"
 #include <QCoreApplication>
@@ -21,7 +22,7 @@
 namespace {
 constexpr qint64 kProgramCheckTtlMs = 12 * 60 * 60 * 1000;
 constexpr int kModelConnectionTestTimeoutMs = 120000;
-constexpr int kResearchObservationVersion = 6;
+constexpr int kResearchObservationVersion = 7;
 constexpr qsizetype kRecentFailures = 80;
 constexpr qint64 kFailureLogBytes = 1024 * 1024;
 QString researchScopeFingerprint(const QJsonObject &scope) {
@@ -80,10 +81,10 @@ AiService::AiService(AgentRuntime *runtime, SoftwareDiscovery *discovery, const 
             if (result.value("ok").toBool()) {
                 m_catalog = result;
                 m_healthAttempts.remove(saved.context.value("softwareId").toString());
-                if (saved.context.value("kind").toString() == "EXPLORE" && saved.epoch == m_environmentEpoch) {
-                    m_invalidated.remove(saved.context.value("softwareId").toString());
+                // A metadata-only report replaces previous local claims rather
+                // than carrying them into a changed software environment.
+                if (saved.epoch == m_environmentEpoch && m_invalidated.remove(saved.context.value("softwareId").toString()))
                     persistInvalidations();
-                }
                 ++m_viewRevision; rebuildWatches();
                 recordAutomatic(saved.context, true, "OK", tr("能力描述已保存"));
             } else {
@@ -192,10 +193,18 @@ AiService::AiService(AgentRuntime *runtime, SoftwareDiscovery *discovery, const 
             {"message", tr("本机扫描范围已变更，下轮按最新设置重新探索")}};
         connect(&lane->worker, &AiWorkerBridge::progress, this,
                 [this, lane](const QString &job, const QJsonObject &update) {
+            if (lane->context.value("jobId").toString() != job) return;
+            const auto stage = update.value("stage").toString();
             const auto code = update.value("code").toString();
-            if (lane->context.value("jobId").toString() != job
-                || update.value("stage").toString() != "WEB_RESEARCH_UNAVAILABLE" || !code.startsWith("WEB_SEARCH_")) return;
-            logAutomaticFailure(lane->context, code, update.value("message").toString());
+            if (stage == "WEB_RESEARCH_UNAVAILABLE" && code.startsWith("WEB_SEARCH_")) {
+                logAutomaticFailure(lane->context, code, update.value("message").toString());
+            } else if (stage == "RESEARCH_PARTIAL_REPORT") {
+                static const QRegularExpression safeCode(R"(\A[A-Z0-9_]{1,96}\z)");
+                const auto reason = safeCode.match(code).hasMatch() ? code : QStringLiteral("UNKNOWN");
+                const auto message = tr("模型未完成完整报告，改用已有证据生成简报（%1）。").arg(reason);
+                // A recovery event is diagnostic only. The following result still follows the normal save path.
+                logAutomaticFailure(lane->context, "RESEARCH_PARTIAL_REPORT", message, tr("降级保留报告"));
+            } else return;
             announce();
         });
         connect(&lane->worker, &AiWorkerBridge::toolRequested, this,
@@ -535,7 +544,10 @@ bool AiService::startAutomatic(AutoLane &lane, const QJsonObject &row, const QSt
     if (explore && !lane.gateway.begin(job, row, root, false, error, true, false, true, researchScope)) return false;
     if (health && !lane.gateway.begin(job, row, root, true, error, false, true)) return false;
     const auto researchScopes = explore ? lane.gateway.researchScopes() : QJsonArray{};
-    if (explore && researchScopes.isEmpty()) { lane.gateway.end(); return false; }
+    if (explore && !AutomaticResearchPolicy::hasApprovedLocalAnchor(researchScopes)) {
+        lane.gateway.end();
+        return false;
+    }
     lane.epoch = m_environmentEpoch;
     lane.context = {{"jobId", job}, {"kind", kind}, {"softwareId", row.value("softwareId")},
         {"softwareFingerprint", CapabilityStore::softwareFingerprint(row)}, {"rootPath", explore ? root : QString()},
@@ -550,7 +562,7 @@ bool AiService::startAutomatic(AutoLane &lane, const QJsonObject &row, const QSt
         if (explore) budget.insert("complexMaxSteps", qMin(32, baseSteps * 2));
     }
     auto workerFacts = row;
-    if (health) workerFacts.insert("softwareRootAvailable", !root.isEmpty());
+    if (research || health) workerFacts.insert("softwareRootAvailable", !root.isEmpty());
     if (research) workerFacts.insert("platform", QSysInfo::kernelType());
     QJsonObject payload{{"kind", kind}, {"software", workerFacts}, {"shareToolOutput", explore || health}, {"budget", budget}, {"plainDescription", true}, {"automatic", true},
         {"model", QJsonObject{{"baseUrl", m_configuration.value("baseUrl")}, {"model", m_configuration.value("model")}, {"apiKey", m_configuration.value("apiKey")}}}};
@@ -676,8 +688,9 @@ void AiService::advanceAutomatic() {
     const auto metadata = discovery.value("metadata").toObject();
     const auto scope = metadata.value("configuration").toObject();
     const auto scopeFingerprint = researchScopeFingerprint(scope);
+    const bool configuredScan = !scope.value("roots").toArray().isEmpty();
     if (metadata.value("scanSummary").toObject().value("status").toString() == "NOT_RUN"
-        && (!scope.value("roots").toArray().isEmpty() || scope.value("includePathTools").toBool())) {
+        && (configuredScan || scope.value("includePathTools").toBool())) {
         show("DISCOVERING"); return;
     }
     const auto analyses = m_catalog.value("analyses").toArray();
@@ -704,19 +717,11 @@ void AiService::advanceAutomatic() {
                     && old.value("researchScopeFingerprint").toString() == scopeFingerprint))) {
             ++completed; continue;
         }
-        auto root = row.value("installLocation").toString();
-        const auto entry = row.value("entryPath").toString();
-        if (root.isEmpty() && row.value("source").toString() != "PATH" && QDir::isAbsolutePath(entry))
-            root = QFileInfo(entry).absolutePath();
-        root = QDir::fromNativeSeparators(root);
-        const auto systemRoot = QDir::fromNativeSeparators(qEnvironmentVariable("SystemRoot"));
-        const auto normalizedRoot = QDir::cleanPath(root);
-        const bool systemDirectory = !systemRoot.isEmpty() && (normalizedRoot.compare(systemRoot, Qt::CaseInsensitive) == 0
-            || normalizedRoot.startsWith(systemRoot + '/', Qt::CaseInsensitive));
-        const bool explore = !root.startsWith("//") && QDir::isAbsolutePath(root)
-            && !systemDirectory && normalizedRoot.compare(QDir::cleanPath(QDir::homePath()), Qt::CaseInsensitive) != 0
-            && !QDir(root).isRoot() && QFileInfo(root).isDir() && !ScopedScanner::isLinkedPath(root);
-        if (oldKind == "EXPLORE" && !explore && !old.value("rootPath").toString().isEmpty()) {
+        const auto root = AutomaticResearchPolicy::softwareDirectory(row);
+        const bool explore = !root.isEmpty() || configuredScan;
+        // Keep a user-created exploration if its custom directory disappeared;
+        // automatic records have no such override and can be refreshed from metadata.
+        if (oldKind == "EXPLORE" && !old.value("automatic").toBool() && !explore && !old.value("rootPath").toString().isEmpty()) {
             if (!m_missingRootLogged.contains(id)) {
                 m_missingRootLogged.insert(id);
                 logAutomaticFailure({{"softwareId", id}, {"softwareName", row.value("name")}, {"kind", "EXPLORE"}},
@@ -739,11 +744,11 @@ void AiService::advanceAutomatic() {
             m_autoAttempts.insert(id, attempt);
             QString error;
             latest = row.value("name").toString();
-            const auto scanRoot = explore ? root : QString();
-            if (!startAutomatic(*lane, row, "EXPLORE", scanRoot, &error)
-                && (scanRoot.isEmpty() || !startAutomatic(*lane, row, "EXPLORE", {}, &error))
-                && !startAutomatic(*lane, row, "IDENTIFY", {}, &error)) {
-                recordAutomatic({{"softwareId", id}, {"kind", explore ? "EXPLORE" : "IDENTIFY"}}, false, "WORKER_START_REJECTED", error);
+            bool started = explore && startAutomatic(*lane, row, "EXPLORE", root, &error);
+            if (!started && !root.isEmpty() && configuredScan)
+                started = startAutomatic(*lane, row, "EXPLORE", {}, &error);
+            if (!started && !startAutomatic(*lane, row, "IDENTIFY", {}, &error)) {
+                recordAutomatic({{"softwareId", id}, {"kind", "IDENTIFY"}}, false, "WORKER_START_REJECTED", error);
                 show("PARTIAL"); return;
             }
             break;

@@ -96,13 +96,14 @@ class ResearchScenarioTest(unittest.IsolatedAsyncioTestCase):
         def answer(payload):
             self.assertIn("opencv", json.dumps(data_from(payload, 2)))
             self.assertIn("pandas", json.dumps(data_from(payload)))
-            return ("本机发现：vision [e1]\n"
+            return ("软件用途：管理独立的环境及每个环境的软件包 [w1]\n"
+                    "本机发现：vision [e1]\n"
                     "本机发现：opencv [e3]\n"
                     "本机发现：analytics [e2]\n"
                     "本机发现：pandas [e4]\n"
                     "本机发现：phantom [e3]\n"
-                    "发现项：ENVIRONMENT | vision | 图像处理环境 [e1][e3]\n"
-                    "发现项：ENVIRONMENT | analytics | 表格分析环境 [e2][e4]\n"
+                    "发现项：ENVIRONMENT | vision | 有 OpenCV 图像处理包的线索 [e1][e3]\n"
+                    "发现项：ENVIRONMENT | analytics | 有 pandas 表格分析包的线索 [e2][e4]\n"
                     "发现项：ENVIRONMENT | phantom | 与本机证据无关的环境 [e3]")
 
         result = await self.research("Conda", "ENVIRONMENTS", ["FIND: " + json.dumps(query), second_page,
@@ -125,13 +126,14 @@ class ResearchScenarioTest(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(set(components[name]["evidenceIds"]), proofs)
         self.assertNotIn("发现项", result["description"])
         self.assertNotIn("phantom", result["description"])
-        self.assertIn("opencv", result["description"])
+        self.assertIn("OpenCV", result["description"])
         self.assertIn("pandas", result["description"])
 
     async def test_vscode_extension_does_not_turn_a_declared_dependency_into_an_installed_extension(self):
         manifest = "vscode/extensions/fixture-linter/package.json"
         result = await self.research("VS Code", "EXTENSIONS", [
             f'READ_METADATA: {{"scope":"scan_1","path":"{manifest}"}}',
+            "软件用途：通过扩展给编辑器添加功能 [w1]\n"
             "本机发现：fixture-linter [e1]\n"
             "发现项：EXTENSION | fixture-linter | 代码检查扩展 [e1]\n"
             "发现项：EXTENSION | ghost-dependency | 假定已安装的插件 [e1]",
@@ -147,13 +149,15 @@ class ResearchScenarioTest(unittest.IsolatedAsyncioTestCase):
         result = await self.research("7-Zip", "CLI", [
             'CHECK: ["7z.exe"]',
             "本机发现：7z.exe [e1]\n"
-            "通用用法：可用 x 子命令解压归档 [w1]\n"
+            "软件用途：管理并解压压缩归档 [w1]\n"
+            "使用方法：可用 x 子命令解压归档 [w1]\n"
             "发现项：ENTRY_POINT | 7z.exe | 命令行归档工具 [e1]",
         ], [("check_files", {"paths": ["7z.exe"]}, {"ok": True, "data": {"files": [{
             "relativePath": "7z.exe", "state": "PRESENT", "binaryFormat": "PE", "binaryKind": "CONSOLE",
         }]}})], source="The x command extracts archive contents with full paths.")
         self.assertIn("7z.exe", result["description"])
         self.assertIn("可用 x 子命令解压归档", result["description"])
+        self.assertTrue(result["description"].startswith("软件用途：管理并解压压缩归档 [w1]\n使用方法："))
         self.assertEqual([(row["kind"], row["name"]) for row in result["researchComponents"]],
                          [("ENTRY_POINT", "7z.exe")])
 

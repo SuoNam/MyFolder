@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 import httpx
 from .models import Job, WorkerError
 
@@ -19,6 +20,54 @@ RESEARCH_TOPICS = {
     "CLI": "command line options capabilities inspect formats",
     "INSTALLATION": "installation layout components file locations",
 }
+INVALID_URL_CHARACTERS = re.compile(r'[<>"{}|\\^`]|%(?![0-9a-fA-F]{2})')
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+URL_PATH_SAFE = "/:!$&'()*+,;=-._~%@"
+
+
+def normalize_research_url(value: Any) -> str:
+    """Return a bounded, encoded HTTPS reference suitable for Qt's strict parser."""
+    if (not isinstance(value, str) or not value or len(value) > 640
+            or INVALID_URL_CHARACTERS.search(value)
+            or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in value)):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+        if (parsed.scheme != "https" or not host or "@" in parsed.netloc or "%" in parsed.netloc
+                or parsed.netloc.endswith(":") or (port is not None and port < 1)):
+            return ""
+        if ":" in host:
+            # urlsplit has checked the IPv6 literal, but may ignore trailing
+            # characters outside its closing bracket.
+            if not re.fullmatch(r"\[[0-9a-fA-F:.]+\](?::[0-9]+)?", parsed.netloc):
+                return ""
+            authority = f"[{host}]"
+        else:
+            if "[" in parsed.netloc or "]" in parsed.netloc:
+                return ""
+            authority = host.encode("idna").decode("ascii").lower()
+            labels = authority.removesuffix(".").split(".")
+            if len(authority) > 254 or not all(DNS_LABEL.fullmatch(label) for label in labels):
+                return ""
+        if port is not None:
+            authority += f":{port}"
+        normalized = urlunsplit(("https", authority, quote(parsed.path, safe=URL_PATH_SAFE),
+                                 quote(parsed.query, safe=URL_PATH_SAFE + "?"),
+                                 quote(parsed.fragment, safe=URL_PATH_SAFE + "?")))
+        return normalized if len(normalized) <= 640 else ""
+    except (UnicodeError, ValueError):
+        return ""
+
+
+def research_text(value: Any, length: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    normalized = " ".join(value.split())
+    normalized = "".join(ch for ch in normalized if not unicodedata.category(ch).startswith("C"))
+    # Match the Qt QString limit, including characters represented by a surrogate pair.
+    return normalized.encode("utf-16-le")[:2 * length].decode("utf-16-le", errors="ignore").strip()
 
 
 class ModelClient:
@@ -93,22 +142,16 @@ class ModelClient:
         for row in results[:10]:
             if not isinstance(row, dict):
                 continue
-            ref = row.get("url")
-            if not isinstance(ref, str) or not ref or len(ref) > 640 or any(c.isspace() for c in ref):
+            ref = normalize_research_url(row.get("url"))
+            if not ref or ref in seen or (secret and (secret in ref or secret in str(row.get("url", "")))):
                 continue
-            try:
-                parsed = urlsplit(ref)
-                if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-                    continue
-            except ValueError:
+            title = research_text(row.get("title"), 160)
+            summary = [piece for key, limit in (("summary", 480), ("snippet", 400), ("content", 750))
+                       if (piece := research_text(row.get(key), limit))]
+            if not title or not summary or (secret and (secret in title or any(secret in piece for piece in summary))):
                 continue
-            title = row.get("title")
-            summary = [" ".join(row[k].split())[:limit] for k, limit in (("summary", 480), ("snippet", 400), ("content", 750))
-                       if isinstance(row.get(k), str) and row[k].strip()]
-            if ref in seen or not isinstance(title, str) or not title.strip() or not summary:
-                continue
-            sources.append({"id": f"w{len(sources)+1}", "url": ref, "title": " ".join(title.split())[:160],
-                            "summary": " ".join(dict.fromkeys(summary))[:560]})
+            sources.append({"id": f"w{len(sources)+1}", "url": ref, "title": title,
+                            "summary": research_text(" ".join(dict.fromkeys(summary)), 560)})
             seen.add(ref)
             if len(sources) >= 5:
                 break

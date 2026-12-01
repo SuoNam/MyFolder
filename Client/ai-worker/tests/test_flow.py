@@ -212,7 +212,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _:None).run()
         self.assertEqual(events, ["model", "search", "model", "model", "list_files", "model", "check_files",
                                   "model", "model", "read_metadata", "model"])
-        self.assertEqual(result["description"], "本机发现：app.exe（文件已核对） [e2]\n本机发现：acme（清单声明，版本 2.1） [e3]\n通用用法：打开文件后选择解压 [w1]")
+        self.assertEqual(result["description"], "使用方法：打开文件后选择解压 [w1]\n本机发现：app.exe（文件已核对） [e2]\n本机发现：acme（清单声明，版本 2.1） [e3]")
         self.assertEqual(result["capabilities"][0]["evidenceIds"], ["e2", "e3"])
         self.assertEqual(result["capabilities"][0]["availability"], "UNKNOWN")
         self.assertEqual(result["researchSources"], [{"id":"w1","url":"https://docs.example.com/app","title":"Official usage"}])
@@ -270,7 +270,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                 reply = "LIST: ."
             elif len(payload["toolResults"]) == 2:
                 self.assertTrue(payload["hasLocalFacts"])
-                reply = "本机发现：second [e2]"
+                reply = "本机发现：second [e2]\n公开资料未给出用途或用法"
             elif len(messages) > 2:
                 self.assertIn("已执行同一个工具请求", messages[-1]["content"])
                 reply = 'LIST: {"path":".","cursor":"fixture-cursor"}'
@@ -350,7 +350,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                         elif n < cap:
                             answer = f'CHECK: {{"scope":"scan_2","paths":["{root}/package-{n}.json"]}}'
                         else:
-                            answer = f"本机发现：vision [e1]\n本机发现：opencv [e2]\n本机发现：package-{cap - 1}.json [e{cap}]"
+                            answer = f"本机发现：vision [e1]\n本机发现：opencv [e2]\n本机发现：package-{cap - 1}.json [e{cap}]\n公开资料未给出用途或用法"
                     return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
 
                 async def tool(name, args, _):
@@ -421,7 +421,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
         result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, progress.append).run()
         self.assertEqual(actions, ["list_files", "read_metadata"])
-        self.assertEqual(result["description"], "本机发现：plugins（目录中发现） [e1]\n本机发现：example（清单声明，版本 2.1） [e2]")
+        self.assertEqual(result["description"], "本机发现：example（清单声明，版本 2.1） [e2]")
         self.assertEqual(result["researchWarning"], "WEB_SEARCH_HTTP_ERROR")
         warning, = [event for event in progress if event["stage"] == "WEB_RESEARCH_UNAVAILABLE"]
         self.assertIn("HTTP 503", warning["message"])
@@ -479,7 +479,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(max(input_bytes), 24000)
         self.assertEqual(result["usage"]["tokens"], 60000)
         self.assertEqual(calls, ["list_files", "list_files", "list_files"])
-        self.assertEqual(result["description"], "通用用途：管理文档 [w1]")
+        self.assertEqual(result["description"], "软件用途：管理文档 [w1]")
 
     async def test_each_software_explores_after_its_own_search_without_waiting_for_others(self):
         slow_started, release_slow_search = asyncio.Event(), asyncio.Event()

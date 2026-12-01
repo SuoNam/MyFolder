@@ -4,6 +4,7 @@
 #include <QTemporaryDir>
 #include <QStandardPaths>
 #include <QSignalSpy>
+#include <QScopeGuard>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QJsonDocument>
@@ -12,12 +13,14 @@
 #include <QUuid>
 #include <algorithm>
 #include "../libs/ai/aiservice.h"
+#include "../libs/ai/automaticresearchpolicy.h"
 #include "../libs/ai/capabilitystore.h"
 
 class AiServiceTest : public QObject {
     Q_OBJECT
 private slots:
     void settingsNeverExposeKeyAndFollowIdentity();
+    void automaticResearchRequiresACredibleLocalAnchor();
     void realExplorationUsesRuntimeAndPersistsUnknownCapability();
     void programHealthRequiresGrantAndDoesNotNeedModel();
 };
@@ -45,6 +48,45 @@ void AiServiceTest::settingsNeverExposeKeyAndFollowIdentity() {
     service.configureIdentity("local", "A"); QTRY_VERIFY_WITH_TIMEOUT(service.status().value("ready").toBool(), 10000);
     QVERIFY(!service.status().value("modelConfiguration").toObject().value("hasKey").toBool()); // session-only key was not persisted
     service.clearIdentity(); QVERIFY(!service.status().value("configured").toBool()); runtime.clearCredentials();
+}
+void AiServiceTest::automaticResearchRequiresACredibleLocalAnchor() {
+    using namespace AutomaticResearchPolicy;
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    const auto suite = QDir::cleanPath(fixture.filePath("actual-suite"));
+    const auto stale = fixture.filePath("removed-install-location");
+    QVERIFY(QDir().mkpath(suite));
+    QFile entry(suite + "/fixture.exe"); QVERIFY(entry.open(QIODevice::WriteOnly)); entry.write("metadata fixture"); entry.close();
+
+    const QJsonObject registryOnly{{"presence", "OBSERVED"}, {"discoveryState", "REGISTERED"}, {"source", "HKLM:32"}};
+    QCOMPARE(softwareDirectory(registryOnly), QString());
+    QCOMPARE(softwareDirectory(QJsonObject{{"installLocation", stale}, {"entryPath", suite + "/missing.exe"}}), QString());
+    QCOMPARE(softwareDirectory(QJsonObject{{"installLocation", QDir::homePath()}}), QString());
+    QCOMPARE(softwareDirectory(QJsonObject{{"installLocation", "//host/shared"}}), QString());
+    QCOMPARE(softwareDirectory(QJsonObject{{"installLocation", suite}}), suite);
+    QCOMPARE(softwareDirectory(QJsonObject{{"installLocation", stale}, {"entryPath", entry.fileName()}}), suite);
+
+#ifdef Q_OS_WIN
+    // Simulate an entry directly inside a shared root without touching real system folders.
+    {
+        const auto priorProgramData = qgetenv("ProgramData");
+        const bool hadProgramData = qEnvironmentVariableIsSet("ProgramData");
+        const auto restore = qScopeGuard([&] {
+            if (hadProgramData) qputenv("ProgramData", priorProgramData);
+            else qunsetenv("ProgramData");
+        });
+        QVERIFY(qputenv("ProgramData", suite.toUtf8()));
+        QCOMPARE(softwareDirectory(QJsonObject{{"installLocation", suite}, {"entryPath", entry.fileName()}}), QString());
+    }
+#else
+    QCOMPARE(softwareDirectory(QJsonObject{{"installLocation", "/usr/bin"}, {"entryPath", "/usr/bin/ls"}}), QString());
+#endif
+
+    QVERIFY(!hasApprovedLocalAnchor(QJsonArray{}));
+    QVERIFY(!hasApprovedLocalAnchor(QJsonArray{"program_files", "program_files_x86", "usr_bin", "opt"}));
+    QVERIFY(!hasApprovedLocalAnchor(QJsonArray{"scan_0", "scan_17"}));
+    QVERIFY(hasApprovedLocalAnchor(QJsonArray{"software", "program_files"}));
+    QVERIFY(hasApprovedLocalAnchor(QJsonArray{"program_files", "scan_1"}));
+    QVERIFY(hasApprovedLocalAnchor(QJsonArray{"usr_bin", "scan_16"}));
 }
 void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
     if (!QFileInfo::exists(AI_TEST_PYTHON)) QSKIP("Isolated Python AI dependencies not installed");
@@ -234,7 +276,15 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
         });
     };
     QTRY_VERIFY_WITH_TIMEOUT(rowsWithWarnings(), 20000);
+    const auto hasVerifiedFixturePath = [&service, &sourceRoot] {
+        const auto rows = service.page(0, 50).value("rows").toArray();
+        return std::any_of(rows.begin(), rows.end(), [&sourceRoot](const QJsonValue &value) {
+            return value.toObject().value("keyFilePaths").toArray().contains(sourceRoot + "/Example.exe");
+        });
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(hasVerifiedFixturePath(), 20000);
     QVERIFY(!QJsonDocument(service.reportData()).toJson().contains("example.com/docs"));
+    QVERIFY(!QJsonDocument(service.reportData()).toJson().contains(sourceRoot.toUtf8()));
     QCOMPARE(inferred[0].toObject().value("availability").toString(), QString("UNKNOWN"));
     service.cancel();
     QTRY_VERIFY_WITH_TIMEOUT(!service.status().value("busy").toBool(), 20000);

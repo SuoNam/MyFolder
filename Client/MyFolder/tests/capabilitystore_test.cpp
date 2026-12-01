@@ -184,8 +184,28 @@ void CapabilityStoreTest::savesOnlyLocalResearchProofPaths() {
     QCOMPARE(previous["verifiedFiles"].toArray().size(), 1);
     QCOMPARE(previous["verifiedFiles"].toArray().first().toObject()["relativePath"].toString(), QString("confirmed.txt"));
     QVERIFY(!QJsonDocument(previous).toJson().contains(confirmed.toUtf8()));
+    summary.insert("researchSources", QJsonArray{
+        QJsonObject{{"id", "w1"}, {"url", "file:///local"}, {"title", "Rejected"}},
+        QJsonObject{{"id", "w2"}, {"url", "https://example.com/path%zz"}, {"title", "Malformed escape"}},
+        QJsonObject{{"id", "w3"}, {"url", "https://@example.com/docs"}, {"title", "Empty user info"}},
+        QJsonObject{{"id", "w4"}, {"url", "https://example.com/path"}, {"title", QString(161, QLatin1Char('a'))}},
+        QJsonObject{{"id", "w5"}, {"url", "https://EXAMPLE.COM/good%20path"}, {"title", "  Official docs  "}},
+        QJsonObject{{"id", "w5"}, {"url", "https://example.org/duplicate"}, {"title", "Duplicate reference ID"}}
+    });
+    const auto mixed = CapabilityStore::saveAnalysis(db, context(), summary, events, flag());
+    QVERIFY2(mixed["ok"].toBool(), qPrintable(mixed["error"].toString()));
+    const auto kept = mixed["records"].toArray().first().toObject();
+    QCOMPARE(kept["keyFilePaths"].toArray(), QJsonArray{confirmed});
+    QCOMPARE(kept["description"].toString(), QString("Version information was queried"));
+    const QJsonArray expected{QJsonObject{{"id", "w5"}, {"url", "https://example.com/good%20path"}, {"title", "Official docs"}}};
+    QCOMPARE(kept["researchSources"].toArray(), expected);
+    QCOMPARE(mixed["analyses"].toArray().first().toObject()["researchSources"].toArray(), expected);
     summary.insert("researchSources", QJsonArray{QJsonObject{{"id", "w1"}, {"url", "file:///local"}, {"title", "Rejected"}}});
-    QVERIFY(!CapabilityStore::saveAnalysis(db, context(), summary, events, flag())["ok"].toBool());
+    const auto noSources = CapabilityStore::saveAnalysis(db, context(), summary, events, flag());
+    QVERIFY2(noSources["ok"].toBool(), qPrintable(noSources["error"].toString()));
+    const auto localOnly = noSources["records"].toArray().first().toObject();
+    QCOMPARE(localOnly["keyFilePaths"].toArray(), QJsonArray{confirmed});
+    QVERIFY(!localOnly.contains("researchSources"));
 }
 void CapabilityStoreTest::savesDeepResearchEvidenceForLaterVerification() {
     QTemporaryDir fixture; QVERIFY(fixture.isValid());

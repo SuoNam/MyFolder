@@ -426,20 +426,29 @@ QJsonArray manifestObservations(const QJsonObject &proofs) {
 }
 QJsonArray researchSources(const QJsonObject &analysis) {
     const auto sources = analysis.value("researchSources");
-    if (sources.isUndefined()) return {};
-    if (!sources.isArray() || sources.toArray().isEmpty() || sources.toArray().size() > 5)
-        throw std::runtime_error("联网资料引用无效");
+    if (!sources.isArray()) return {};
+    static const QRegularExpression sourceId(R"(\Aw[1-5]\z)");
+    static const QRegularExpression embeddedCredentials(R"(\Ahttps://[^/?#]*@)", QRegularExpression::CaseInsensitiveOption);
     QSet<QString> ids; QJsonArray verified;
     for (const auto &value : sources.toArray()) {
-        if (!value.isObject()) throw std::runtime_error("联网资料引用无效");
+        if (verified.size() >= 5) break;
+        if (!value.isObject()) continue;
         const auto item = value.toObject();
-        fields(item, {"id", "title", "url"});
-        const auto id = text(item, "id", 2), title = text(item, "title", 160), address = text(item, "url", 640);
+        if (item.size() != 3) continue;
+        const auto id = item.value("id").toString(), title = item.value("title").toString().trimmed(),
+                   address = item.value("url").toString();
+        if (!sourceId.match(id).hasMatch() || ids.contains(id) || title.isEmpty() || title.size() > 160
+            || address.size() > 640 || embeddedCredentials.match(address).hasMatch()
+            || std::any_of(title.cbegin(), title.cend(), [](QChar ch) {
+                   return ch.category() == QChar::Other_Control || ch.category() == QChar::Other_Format;
+               })) continue;
         const QUrl url(address, QUrl::StrictMode);
-        if (!QRegularExpression("^w[1-5]$").match(id).hasMatch() || ids.contains(id)
-            || !url.isValid() || url.scheme() != "https" || url.host().isEmpty() || !url.userInfo().isEmpty())
-            throw std::runtime_error("联网资料引用无效");
-        ids.insert(id); verified.append(QJsonObject{{"id", id}, {"title", title}, {"url", address}});
+        if (!url.isValid() || url.scheme() != "https" || url.host().isEmpty() || !url.userInfo().isEmpty()
+            || url.port() == 0) continue;
+        const auto encoded = url.toEncoded();
+        if (encoded.size() > 640) continue;
+        ids.insert(id);
+        verified.append(QJsonObject{{"id", id}, {"title", title}, {"url", QString::fromLatin1(encoded)}});
     }
     return verified;
 }
@@ -561,6 +570,7 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
         if (QUuid(jobId).isNull() || proofs.size() > (automaticResearch ? kAutomaticResearchProofs : kOrdinaryAnalysisProofs))
             throw std::runtime_error("分析任务或证据数量无效");
         const auto at = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        // A malformed optional public reference must not discard the local report and its proof.
         const auto sources = researchSources(analysis);
         const auto keyPaths = checkedResearchPaths(proofs);
         if (!sources.isEmpty() && keyPaths.isEmpty() && analysis.value("description").toString().trimmed().isEmpty())
