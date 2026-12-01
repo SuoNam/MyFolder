@@ -22,7 +22,7 @@
 namespace {
 constexpr qint64 kProgramCheckTtlMs = 12 * 60 * 60 * 1000;
 constexpr int kModelConnectionTestTimeoutMs = 120000;
-constexpr int kResearchObservationVersion = 7;
+constexpr int kResearchObservationVersion = 8;
 constexpr qsizetype kRecentFailures = 80;
 constexpr qint64 kFailureLogBytes = 1024 * 1024;
 QString researchScopeFingerprint(const QJsonObject &scope) {
@@ -225,13 +225,16 @@ AiService::AiService(AgentRuntime *runtime, SoftwareDiscovery *discovery, const 
                 lane->worker.sendToolResult(correlation, scopeChanged() ? obsoleteScopeResult : result);
         });
         connect(&lane->worker, &AiWorkerBridge::jobFinished, this,
-                [this, lane](const QString &job, bool ok, const QJsonObject &result, const QString &code, const QString &message) {
+                [this, lane, scopeChanged](const QString &job, bool ok, const QJsonObject &result, const QString &code, const QString &message) {
             if (lane->context.value("jobId").toString() != job) return;
             const auto context = lane->context;
+            const auto kind = context.value("kind").toString();
+            auto proofs = (kind == "EXPLORE" || kind == "CHECK_AVAILABILITY") && !scopeChanged()
+                ? AiWorkerBridge::redactData(lane->gateway.evidence(job), m_configuration.value("apiKey").toString())
+                : QJsonObject{};
             lane->context = {};
-            auto proofs = AiWorkerBridge::redactData(lane->gateway.evidence(), m_configuration.value("apiKey").toString());
             lane->gateway.end();
-            if (context.value("kind").toString() == "CHECK_AVAILABILITY") {
+            if (kind == "CHECK_AVAILABILITY") {
                 if (!ok && code == "MODEL_TOOL_REQUEST_INVALID")
                     proofs.insert("worker-protocol", QJsonObject{{"tool", "worker_protocol"}, {"code", code}});
                 if (!ok) recordAutomatic(context, false, code, message);
@@ -568,6 +571,7 @@ bool AiService::startAutomatic(AutoLane &lane, const QJsonObject &row, const QSt
         {"model", QJsonObject{{"baseUrl", m_configuration.value("baseUrl")}, {"model", m_configuration.value("model")}, {"apiKey", m_configuration.value("apiKey")}}}};
     if (research) {
         payload.insert("researchSoftware", true);
+        payload.insert("deepResearch", true);
         payload.insert("researchScopes", researchScopes);
     }
     if (health && !m_invalidated.contains(row.value("softwareId").toString())) {
@@ -910,9 +914,12 @@ void AiService::finishJob(bool ok, const QString &code, const QString &message) 
 }
 void AiService::onWorkerFinished(const QString &id, bool ok, const QJsonObject &result, const QString &code, const QString &message) {
     if (m_context.value("jobId").toString() != id) return;
-    const auto proofs = AiWorkerBridge::redactData(m_gateway.evidence(), m_configuration.value("apiKey").toString()); m_gateway.end();
+    const auto kind = m_context.value("kind").toString();
+    const auto proofs = kind == "EXPLORE"
+        ? AiWorkerBridge::redactData(m_gateway.evidence(id), m_configuration.value("apiKey").toString()) : QJsonObject{};
+    m_gateway.end();
     if (!ok) { finishJob(false, code, message); return; }
-    if (m_context.value("kind").toString() == "TEST_MODEL") { finishJob(true, "OK", tr("模型接口已连通")); return; }
+    if (kind == "TEST_MODEL") { finishJob(true, "OK", tr("模型接口已连通")); return; }
     const auto current = software(m_context.value("softwareId").toString());
     if (current.isEmpty() || CapabilityStore::softwareFingerprint(current) != m_context.value("softwareFingerprint").toString()) { finishJob(false, "SOFTWARE_CHANGED", tr("探索期间软件事实发生变化，结果未保存，请重新发现/探索")); return; }
     const auto path = ownedPath("capabilities.sqlite"); const auto context = m_context; const auto flag = m_cancel;

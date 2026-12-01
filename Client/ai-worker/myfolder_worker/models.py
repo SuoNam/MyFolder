@@ -50,6 +50,7 @@ class Job(StrictModel):
     plainDescription: bool = False
     automatic: bool = False
     researchSoftware: bool = False
+    deepResearch: bool = False
     researchScopes: list[str] = Field(default_factory=list, max_length=24)
 
     @property

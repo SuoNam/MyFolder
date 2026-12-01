@@ -658,7 +658,7 @@ void LocalExecutionGatewayTest::checksRegisteredFileEvenWithoutDirectory() {
     LocalExecutionGateway gateway(&runtime); QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult);
     QString error;
     QVERIFY(gateway.begin("registered", {{"name", "Registered App"}, {"entryPath", registered}}, {}, true, &error, false, true));
-    const auto proof = gateway.evidence().value("registered-file-facts").toObject();
+    const auto proof = gateway.evidence("registered").value("registered-file-facts").toObject();
     QVERIFY(!QJsonDocument(proof).toJson().contains(fixture.path().toUtf8()));
     QCOMPARE(proof.value("data").toObject().value("files").toArray().first().toObject().value("state").toString(), QString("PRESENT"));
     gateway.dispatch("registered", "check", request("check_files", {{"paths", QJsonArray{"not-registered.json"}}}));
@@ -667,10 +667,10 @@ void LocalExecutionGatewayTest::checksRegisteredFileEvenWithoutDirectory() {
     QCOMPARE(files.first().toObject().value("name").toString(), QString("manifest.json"));
     gateway.end();
     QVERIFY(gateway.begin("absent", {{"name", "App"}}, {}, true, &error, false, true));
-    QCOMPARE(gateway.evidence().value("registered-file-facts").toObject().value("code").toString(), QString("HEALTH_NO_RECORDED_PATH"));
+    QCOMPARE(gateway.evidence("absent").value("registered-file-facts").toObject().value("code").toString(), QString("HEALTH_NO_RECORDED_PATH"));
     gateway.end();
     QVERIFY(gateway.begin("unavailable", {{"name", "App"}, {"installLocation", fixture.filePath("missing")}}, {}, true, &error, false, true));
-    QCOMPARE(gateway.evidence().value("registered-file-facts").toObject().value("code").toString(), QString("HEALTH_DIRECTORY_UNAVAILABLE"));
+    QCOMPARE(gateway.evidence("unavailable").value("registered-file-facts").toObject().value("code").toString(), QString("HEALTH_DIRECTORY_UNAVAILABLE"));
 #ifdef Q_OS_WIN
     gateway.dispatch("unavailable", "shared", request("check_files", {{"scope", "system_native"}, {"paths", QJsonArray{"kernel32.dll"}}}));
     const auto shared = results.last()[2].toJsonObject().value("data").toObject().value("files").toArray();
@@ -758,8 +758,9 @@ void LocalExecutionGatewayTest::researchFilesAreReadOnlyAndOnlyRelativeNamesReac
     QCOMPARE(files.at(2).toObject()["state"].toString(), QString("NOT_VERIFIED"));
     QVERIFY(!result.contains("localVerifiedPaths"));
     QVERIFY(!QJsonDocument(result["data"].toObject()).toJson().contains(app.toUtf8()));
-    const auto proof = gateway.evidence()["e1"].toObject()["localVerifiedPaths"].toArray();
+    const auto proof = gateway.evidence("research")["e1"].toObject()["localVerifiedPaths"].toArray();
     QCOMPARE(proof, QJsonArray{QFileInfo(app).canonicalFilePath()});
+    QVERIFY(gateway.evidence("identify-next").isEmpty());
     gateway.dispatch("research", "read-manifest", request("read_metadata", {
         {"scope", scope}, {"relativePath", prefix + "features.json"}}));
     const auto manifest = results.last()[2].toJsonObject();
@@ -768,7 +769,11 @@ void LocalExecutionGatewayTest::researchFilesAreReadOnlyAndOnlyRelativeNamesReac
     QVERIFY(!QJsonDocument(manifest).toJson().contains(fixture.path().toUtf8()));
     gateway.dispatch("research", "deny", request("run_program", {{"relativeExecutable", prefix + "app.exe"}, {"arguments", QJsonArray{}}}));
     QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("AUTOMATIC_METADATA_ONLY"));
-    gateway.end(); runtime.clearCredentials();
+    gateway.end();
+    QVERIFY(gateway.evidence("research").isEmpty());
+    QVERIFY(gateway.evidence("identify-next").isEmpty());
+    QVERIFY(gateway.evidence(QString()).isEmpty());
+    runtime.clearCredentials();
 }
 QTEST_GUILESS_MAIN(LocalExecutionGatewayTest)
 #include "localexecutiongateway_test.moc"

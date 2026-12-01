@@ -12,6 +12,10 @@ from .models import Job, WorkerError
 MODEL_READ_IDLE_SECONDS = 5 * 60
 MODEL_CONNECT_SECONDS = 60
 SEARCH_CONNECT_SECONDS = 8
+INITIAL_RESEARCH_SOURCE_COUNT = 5
+FOLLOWUP_RESEARCH_SOURCE_COUNT = 4
+MAX_RESEARCH_SOURCES = 12
+MAX_REFINED_SOURCE_SUMMARY = 1000
 RESEARCH_TOPICS = {
     "COMPONENTS": "components manifests detection installed modules",
     "ENVIRONMENTS": "list local environments dependencies packages",
@@ -19,6 +23,12 @@ RESEARCH_TOPICS = {
     "MODELS": "local models inventory storage manifests",
     "CLI": "command line options capabilities inspect formats",
     "INSTALLATION": "installation layout components file locations",
+}
+RESEARCH_FOLLOWUP_INTENTS = {
+    "USAGE": "官方文档 用户指南 菜单入口 操作步骤 user guide tutorial",
+    "TASKS": "官方文档 功能 使用场景 工作流程 features workflows",
+    "REQUIREMENTS": "官方文档 支持版本 硬件 权限 适用条件 system requirements",
+    "STRUCTURE": "官方文档 模块 组件 插件 配置文件 目录结构 components configuration",
 }
 INVALID_URL_CHARACTERS = re.compile(r'[<>"{}|\\^`]|%(?![0-9a-fA-F]{2})')
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -62,7 +72,7 @@ def normalize_research_url(value: Any) -> str:
 
 
 def research_text(value: Any, length: int) -> str:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or length <= 0:
         return ""
     normalized = " ".join(value.split())
     normalized = "".join(ch for ch in normalized if not unicodedata.category(ch).startswith("C"))
@@ -93,6 +103,49 @@ class ModelClient:
 
     async def research_software(self, topic: str = "COMPONENTS") -> list[dict[str, str]]:
         """Use only redacted inventory fields and a fixed public lookup topic."""
+        sources = await self._search_research(
+            " official docs " + RESEARCH_TOPICS.get(topic, RESEARCH_TOPICS["COMPONENTS"]),
+            INITIAL_RESEARCH_SOURCE_COUNT,
+        )
+        return [{"id": f"w{index}", **source} for index, source in enumerate(sources, 1)]
+
+    async def refine_research(self, intent: str, previous_sources: list[dict[str, str]]) -> list[dict[str, str]]:
+        """Look up one allowlisted aspect; never reuse model text as a search query."""
+        if not isinstance(intent, str) or intent not in RESEARCH_FOLLOWUP_INTENTS:
+            raise WorkerError("WEB_SEARCH_QUERY_INVALID", "联网补查只接受预设调查方向")
+        merged = [source.copy() for source in previous_sources[:MAX_RESEARCH_SOURCES]]
+        if len(merged) >= MAX_RESEARCH_SOURCES:
+            return merged
+        fresh = await self._search_research(" " + RESEARCH_FOLLOWUP_INTENTS[intent], FOLLOWUP_RESEARCH_SOURCE_COUNT,
+                                            focused=True)
+        seen = {source["url"]: source for source in merged}
+        used_ids = {source["id"] for source in merged}
+        ids = (f"w{index}" for index in range(1, MAX_RESEARCH_SOURCES + 1) if f"w{index}" not in used_ids)
+        for source in fresh:
+            if prior := seen.get(source["url"]):
+                # The same guide can be returned with a different excerpt for a
+                # different query. Keep the original citation and full snippet.
+                old = prior["summary"]
+                new = source["summary"]
+                if new not in old:
+                    if old in new:
+                        prior["summary"] = new
+                    else:
+                        extra = research_text(new, MAX_REFINED_SOURCE_SUMMARY - len(old.encode("utf-16-le")) // 2 - 1)
+                        if extra:
+                            prior["summary"] = f"{old} {extra}"
+                continue
+            source_id = next(ids, None)
+            if source_id is None:
+                break
+            item = {"id": source_id, **source}
+            merged.append(item)
+            seen[source["url"]] = item
+            if len(merged) >= MAX_RESEARCH_SOURCES:
+                break
+        return merged
+
+    def _research_query(self, suffix: str) -> str:
         parts = []
         secret = self.job.model.apiKey.get_secret_value()
         for key, limit in (("name", 60), ("publisher", 25), ("version", 15)):
@@ -104,8 +157,11 @@ class ModelClient:
                     parts.append(value)
             if key == "name" and not parts:
                 raise WorkerError("WEB_SEARCH_QUERY_INVALID", "没有可安全用于搜索的软件名称")
-        suffix = " official docs " + RESEARCH_TOPICS.get(topic, RESEARCH_TOPICS["COMPONENTS"])
-        query = " ".join(parts)[:128 - len(suffix)].rstrip() + suffix
+        return " ".join(parts)[:128 - len(suffix)].rstrip() + suffix
+
+    async def _search_research(self, suffix: str, count: int, *, focused: bool = False) -> list[dict[str, str]]:
+        query = self._research_query(suffix)
+        secret = self.job.model.apiKey.get_secret_value()
         base = urlsplit(self.job.model.baseUrl)
         path = base.path.rstrip("/")
         if not path.endswith("/v1"):
@@ -119,7 +175,7 @@ class ModelClient:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False,
                                          transport=self._transport) as client:
                 async with client.stream("POST", url, headers=headers,
-                                         json={"query": query, "count": 5, "need_content": True}) as response:
+                                         json={"query": query, "count": count, "need_content": True}) as response:
                     if response.status_code != 200:
                         raise WorkerError("WEB_SEARCH_HTTP_ERROR", f"联网搜索返回 HTTP {response.status_code}；当前模型服务需支持搜索接口")
                     buffer = bytearray()
@@ -139,6 +195,10 @@ class ModelClient:
             raise WorkerError("WEB_SEARCH_RESPONSE_INVALID", "联网搜索响应无法解析") from None
         sources: list[dict[str, str]] = []
         seen = set()
+        # A result's query-specific excerpt can be more useful than its broad
+        # summary when looking for a concrete operation or requirement.
+        summary_fields = (("snippet", 400), ("summary", 480), ("content", 750)) if focused else (
+            ("summary", 480), ("snippet", 400), ("content", 750))
         for row in results[:10]:
             if not isinstance(row, dict):
                 continue
@@ -146,14 +206,14 @@ class ModelClient:
             if not ref or ref in seen or (secret and (secret in ref or secret in str(row.get("url", "")))):
                 continue
             title = research_text(row.get("title"), 160)
-            summary = [piece for key, limit in (("summary", 480), ("snippet", 400), ("content", 750))
+            summary = [piece for key, limit in summary_fields
                        if (piece := research_text(row.get(key), limit))]
             if not title or not summary or (secret and (secret in title or any(secret in piece for piece in summary))):
                 continue
-            sources.append({"id": f"w{len(sources)+1}", "url": ref, "title": title,
-                            "summary": research_text(" ".join(dict.fromkeys(summary)), 560)})
+            sources.append({"url": ref, "title": title,
+                            "summary": research_text(" ".join(dict.fromkeys(summary)), 720 if focused else 560)})
             seen.add(ref)
-            if len(sources) >= 5:
+            if len(sources) >= count:
                 break
         if not sources:
             raise WorkerError("WEB_SEARCH_NO_EVIDENCE", "联网搜索没有返回可用资料")

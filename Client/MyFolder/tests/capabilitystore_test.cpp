@@ -15,6 +15,8 @@ private slots:
     void checksEntriesAfterSavingTheCapabilityTable();
     void reusesOnlyTheMatchingSoftwareExploration();
     void savesOnlyLocalResearchProofPaths();
+    void identificationCannotInheritPreviousExplorationProofs();
+    void boundsMultiSourceReportsAndVerificationInput();
     void savesDeepResearchEvidenceForLaterVerification();
     void handsOffOnlyLocallyBackedComponentsForMatchedSoftware();
     void handsOffObservedDirectoryPagesWithoutClaimingMissingPages();
@@ -206,6 +208,101 @@ void CapabilityStoreTest::savesOnlyLocalResearchProofPaths() {
     const auto localOnly = noSources["records"].toArray().first().toObject();
     QCOMPARE(localOnly["keyFilePaths"].toArray(), QJsonArray{confirmed});
     QVERIFY(!localOnly.contains("researchSources"));
+}
+void CapabilityStoreTest::identificationCannotInheritPreviousExplorationProofs() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    const auto db = fixture.filePath("capabilities.sqlite");
+    const auto entry = fixture.filePath("tool.exe");
+    QFile file(entry); QVERIFY(file.open(QIODevice::WriteOnly)); file.write("local evidence"); file.close();
+    const QJsonArray confirmed{QJsonObject{{"state", "PRESENT"}, {"relativePath", "tool.exe"}}};
+    const QJsonObject files{{"e1", QJsonObject{
+        {"tool", "check_files"}, {"code", "RESEARCH_FILES_CHECKED"}, {"ok", true},
+        {"localVerifiedPaths", QJsonArray{entry}},
+        {"data", QJsonObject{{"scope", "software"}, {"files", confirmed}}}
+    }}};
+    const auto first = context();
+    const auto explored = CapabilityStore::saveAnalysis(db, first, analysis(), files, flag());
+    QVERIFY2(explored["ok"].toBool(), qPrintable(explored["error"].toString()));
+    QCOMPARE(explored["records"].toArray().first().toObject()["keyFilePaths"].toArray(), QJsonArray{entry});
+    QVERIFY(CapabilityStore::evidence(db, first["jobId"].toString() + ":e1")["state"].toString() == "RETAINED");
+
+    const QJsonObject software{{"softwareId", "software-B"}, {"name", "Other registered software"}};
+    auto next = context();
+    next.insert("softwareId", "software-B");
+    next.insert("softwareFingerprint", CapabilityStore::softwareFingerprint(software));
+    next.insert("kind", "IDENTIFY");
+    next.insert("automatic", true);
+    next.insert("shareToolOutput", false);
+    auto summary = analysis();
+    summary.insert("softwareId", "software-B");
+    summary.insert("capabilities", QJsonArray{});
+    summary.insert("steps", 0);
+    // Simulate a caller sending the stale proof batch after a lane is reused.
+    const auto identified = CapabilityStore::saveAnalysis(db, next, summary, files, flag());
+    QVERIFY2(identified["ok"].toBool(), qPrintable(identified["error"].toString()));
+    for (const auto &row : identified["records"].toArray()) {
+        if (row.toObject()["softwareId"].toString() != "software-B") continue;
+        QVERIFY(!row.toObject().contains("keyFilePaths"));
+        QVERIFY(row.toObject()["evidenceRefs"].toArray().isEmpty());
+    }
+    QCOMPARE(CapabilityStore::evidence(db, next["jobId"].toString() + ":e1")["state"].toString(), QString("EXPIRED"));
+    const auto clean = CapabilityStore::previousExploration(db, identified, software);
+    QVERIFY(!clean.contains("verifiedFiles"));
+    QVERIFY(!clean.contains("foundFiles"));
+
+    // Even a stored report from an older release cannot feed these paths to health verification.
+    auto legacy = identified;
+    QJsonArray analyses;
+    for (const auto &value : identified["analyses"].toArray()) {
+        auto profile = value.toObject();
+        if (profile["softwareId"].toString() == "software-B")
+            profile.insert("verifiedFileObservations", QJsonArray{QJsonObject{{"relativePath", "tool.exe"}}});
+        analyses.append(profile);
+    }
+    legacy.insert("analyses", analyses);
+    QVERIFY(!CapabilityStore::previousExploration(db, legacy, software).contains("verifiedFiles"));
+}
+void CapabilityStoreTest::boundsMultiSourceReportsAndVerificationInput() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    const auto db = fixture.filePath("capabilities.sqlite");
+    const QJsonObject software{{"softwareId", "software-A"}, {"name", "Example"}};
+    auto ctx = context();
+    ctx.insert("softwareFingerprint", CapabilityStore::softwareFingerprint(software));
+    auto result = analysis();
+    QJsonArray sources;
+    for (int i = 1; i <= 13; ++i)
+        sources.append(QJsonObject{{"id", QString("w%1").arg(i)},
+            {"url", QString("https://example.com/%1/").arg(i) + QString(570, QChar('a'))},
+            {"title", QString(150, QChar(0x529f))}});
+    result.insert("researchSources", sources);
+    const auto shortSaved = CapabilityStore::saveAnalysis(db, ctx, result, proof(), flag());
+    QVERIFY2(shortSaved["ok"].toBool(), qPrintable(shortSaved["error"].toString()));
+    const auto persisted = shortSaved["analyses"].toArray().first().toObject()["researchSources"].toArray();
+    QCOMPARE(persisted.size(), 12);
+    QCOMPARE(persisted.last().toObject()["id"].toString(), QString("w12"));
+
+    const QString prose(4096, QChar(0x529f));
+    result.insert("description", prose);
+    auto capability = result["capabilities"].toArray().first().toObject();
+    capability.insert("description", prose);
+    result.insert("capabilities", QJsonArray{capability});
+    const auto longSaved = CapabilityStore::saveAnalysis(db, ctx, result, proof(), flag());
+    QVERIFY2(longSaved["ok"].toBool(), qPrintable(longSaved["error"].toString()));
+    const auto fullRecord = longSaved["records"].toArray().first().toObject();
+    QCOMPARE(fullRecord["description"].toString(), prose);
+    QVERIFY(fullRecord["researchSources"].toArray().size() < persisted.size());
+
+    auto profile = longSaved["analyses"].toArray().first().toObject();
+    QJsonArray large;
+    for (int i = 0; i < 40; ++i) large.append(QJsonObject{{"name", QString(240, QChar(0x529f))}});
+    profile.insert("directoryObservations", large);
+    profile.insert("manifestObservations", large);
+    profile.insert("verifiedFileObservations", QJsonArray{QJsonObject{{"relativePath", "tool.exe"}}});
+    auto oversized = longSaved;
+    oversized.insert("analyses", QJsonArray{profile});
+    const auto bounded = CapabilityStore::previousExploration(db, oversized, software);
+    QVERIFY(QJsonDocument(bounded).toJson(QJsonDocument::Compact).size() < 16 * 1024);
+    QCOMPARE(bounded["verifiedFiles"].toArray().first().toObject()["relativePath"].toString(), QString("tool.exe"));
 }
 void CapabilityStoreTest::savesDeepResearchEvidenceForLaterVerification() {
     QTemporaryDir fixture; QVERIFY(fixture.isValid());

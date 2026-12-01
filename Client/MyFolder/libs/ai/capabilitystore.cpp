@@ -20,8 +20,27 @@ namespace {
 constexpr int kAutomaticResearchProofs = 32;
 constexpr int kOrdinaryAnalysisProofs = 16;
 constexpr int kMaximumAnalysisProfileBytes = 32 * 1024;
+constexpr int kMaximumRecordBytes = 16 * 1024;
+// The Python worker accepts up to 16 KiB compact UTF-8 for previousExploration.
+// Leave headroom for any escaping introduced by the IPC redaction/serialization passes.
+constexpr int kMaximumPriorContextBytes = 15 * 1024;
+constexpr int kMaximumResearchSources = 12;
 constexpr qsizetype kMaximumResearchComponents = 16;
 QByteArray encode(const QJsonObject &value) { return QJsonDocument(value).toJson(QJsonDocument::Compact); }
+void addOptionalArray(QJsonObject &target, const QString &key, const QJsonArray &items, int limit)
+{
+    QJsonArray kept;
+    auto candidate = target;
+    for (const auto &item : items) {
+        kept.append(item);
+        candidate.insert(key, kept);
+        if (encode(candidate).size() > limit) {
+            kept.removeLast();
+            continue;
+        }
+        target = candidate;
+    }
+}
 QString hash(const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); }
 QJsonObject failure(const QString &error) { return {{"ok", false}, {"error", error}}; }
 class Connection {
@@ -69,7 +88,7 @@ QJsonObject read(Connection &connection) {
     if (!query.exec("SELECT data FROM cap_record LIMIT 1001")) throw std::runtime_error("读取能力记录失败");
     while (query.next()) {
         const auto bytes = query.value(0).toByteArray();
-        if (records.size() >= 1000 || bytes.size() > 16 * 1024) throw std::runtime_error("能力记录超过读取预算");
+        if (records.size() >= 1000 || bytes.size() > kMaximumRecordBytes) throw std::runtime_error("能力记录超过读取预算");
         const auto row = QJsonDocument::fromJson(bytes).object();
         if (row.isEmpty()) throw std::runtime_error("能力记录损坏"); records.append(row);
     }
@@ -427,11 +446,11 @@ QJsonArray manifestObservations(const QJsonObject &proofs) {
 QJsonArray researchSources(const QJsonObject &analysis) {
     const auto sources = analysis.value("researchSources");
     if (!sources.isArray()) return {};
-    static const QRegularExpression sourceId(R"(\Aw[1-5]\z)");
+    static const QRegularExpression sourceId(R"(\Aw(?:[1-9]|1[0-2])\z)");
     static const QRegularExpression embeddedCredentials(R"(\Ahttps://[^/?#]*@)", QRegularExpression::CaseInsensitiveOption);
     QSet<QString> ids; QJsonArray verified;
     for (const auto &value : sources.toArray()) {
-        if (verified.size() >= 5) break;
+        if (verified.size() >= kMaximumResearchSources) break;
         if (!value.isObject()) continue;
         const auto item = value.toObject();
         if (item.size() != 3) continue;
@@ -474,8 +493,18 @@ QJsonObject CapabilityStore::previousExploration(const QString &path, const QJso
     if (profile.isEmpty()) return {};
     const auto job = profile.value("jobId").toString();
     if (QUuid(job).isNull()) return {};
+    const bool explored = profile.value("kind").toString() == "EXPLORE";
     QJsonObject context{{"kind", profile.value("kind")},
-        {"observedAt", profile.value("completedAt")}, {"description", modelContextText(profile.value("description").toString(), 4096)}};
+        {"observedAt", profile.value("completedAt")}, {"description", modelContextText(profile.value("description").toString(), 1200)},
+        {"observedStructure", QJsonArray{}}, {"capabilities", QJsonArray{}}};
+    // Old releases could copy a previous lane's local evidence into an IDENTIFY result.
+    // Never feed that local evidence back to the verification agent.
+    if (explored) {
+        addOptionalArray(context, "verifiedFiles", profile.value("verifiedFileObservations").toArray(), kMaximumPriorContextBytes);
+        addOptionalArray(context, "components", profile.value("researchComponents").toArray(), kMaximumPriorContextBytes);
+        addOptionalArray(context, "observedMetadata", profile.value("manifestObservations").toArray(), kMaximumPriorContextBytes);
+        addOptionalArray(context, "foundFiles", profile.value("foundFileObservations").toArray(), kMaximumPriorContextBytes);
+    }
     QJsonArray capabilities;
     for (const auto &value : catalog.value("records").toArray()) {
         const auto row = value.toObject();
@@ -498,9 +527,8 @@ QJsonObject CapabilityStore::previousExploration(const QString &path, const QJso
         capabilities = next;
         if (capabilities.size() >= 8) break;
     }
-    context.insert("capabilities", capabilities);
-    const auto components = profile.value("researchComponents").toArray();
-    if (!components.isEmpty()) context.insert("components", components);
+    addOptionalArray(context, "capabilities", capabilities, kMaximumPriorContextBytes);
+    if (!explored) return context;
     auto directories = profile.value("directoryObservations").toArray();
     // Upgrade existing catalogs without re-running the original exploration.
     if (!profile.contains("directoryObservations") && profile.value("shareToolOutput").toBool() &&
@@ -518,13 +546,7 @@ QJsonObject CapabilityStore::previousExploration(const QString &path, const QJso
             // The capability prose is still useful when the older raw evidence has aged out.
         }
     }
-    context.insert("observedStructure", directories);
-    const auto verifiedFiles = profile.value("verifiedFileObservations").toArray();
-    if (!verifiedFiles.isEmpty()) context.insert("verifiedFiles", verifiedFiles);
-    const auto foundFiles = profile.value("foundFileObservations").toArray();
-    if (!foundFiles.isEmpty()) context.insert("foundFiles", foundFiles);
-    const auto manifests = profile.value("manifestObservations").toArray();
-    if (!manifests.isEmpty()) context.insert("observedMetadata", manifests);
+    addOptionalArray(context, "observedStructure", directories, kMaximumPriorContextBytes);
     return context;
 }
 QJsonObject CapabilityStore::load(const QString &path) {
@@ -562,8 +584,10 @@ QJsonObject CapabilityStore::resetWithBackup(const QString &path, const QString 
     } catch (const std::exception &error) { return failure(QString::fromUtf8(error.what())); }
 }
 QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject &context, const QJsonObject &analysis,
-                                         const QJsonObject &proofs, const std::shared_ptr<std::atomic_bool> &cancelled) {
+                                         const QJsonObject &receivedProofs, const std::shared_ptr<std::atomic_bool> &cancelled) {
     try {
+        const bool explored = context.value("kind").toString() == "EXPLORE";
+        const QJsonObject proofs = explored ? receivedProofs : QJsonObject{};
         validate(context, analysis, proofs);
         const auto jobId = context.value("jobId").toString(), softwareId = context.value("softwareId").toString();
         const bool automaticResearch = context.value("automatic").toBool() && context.value("kind").toString() == "EXPLORE";
@@ -583,7 +607,6 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
             const auto manifests = manifestObservations(proofs);
             if (!manifests.isEmpty()) profile.insert("manifestObservations", manifests);
         }
-        if (!sources.isEmpty()) profile.insert("researchSources", sources);
         if (analysis.contains("researchWarning")) profile.insert("researchWarning", analysis.value("researchWarning"));
         if (!keyPaths.isEmpty()) {
             profile.insert("keyFilePaths", keyPaths);
@@ -607,6 +630,7 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
                 if (encode(expanded).size() <= kMaximumAnalysisProfileBytes) profile = std::move(expanded);
             }
         }
+        addOptionalArray(profile, "researchSources", sources, kMaximumAnalysisProfileBytes);
         if (encode(profile).size() > kMaximumAnalysisProfileBytes) throw std::runtime_error("软件分析摘要超过保存上限");
         Connection connection(path); if (!connection.db.transaction()) throw std::runtime_error("无法开始能力表事务");
         QSqlQuery query(connection.db);
@@ -623,7 +647,6 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
             query.addBindValue(jobId + ":" + it.key()); query.addBindValue(jobId); query.addBindValue(encode(descriptor)); query.addBindValue(bytes); query.addBindValue(at);
             if (!query.exec()) throw std::runtime_error("保存执行证据失败");
         }
-        const bool explored = context.value("kind").toString() == "EXPLORE";
         if (explored || context.value("automatic").toBool()) {
             archive(connection, "software_id", softwareId, "REEXPLORED");
             query.prepare("DELETE FROM cap_record WHERE software_id=?"); query.addBindValue(softwareId); if (!query.exec()) throw std::runtime_error("更新能力表失败");
@@ -647,10 +670,10 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
                 }
                 row.insert("jobId", jobId); row.insert("describedAt", at); row.insert("availability", "UNKNOWN"); row.insert("availabilityReason", "NOT_CHECKED");
                 row.insert("softwareFingerprint", context.value("softwareFingerprint")); row.insert("rootPath", context.value("rootPath"));
-                if (!sources.isEmpty()) row.insert("researchSources", sources);
                 if (analysis.contains("researchWarning")) row.insert("researchWarning", analysis.value("researchWarning"));
-                if (!keyPaths.isEmpty()) row.insert("keyFilePaths", keyPaths);
-                if (encode(row).size() > 16 * 1024) throw std::runtime_error("单条能力描述超过保存上限");
+                addOptionalArray(row, "keyFilePaths", keyPaths, kMaximumRecordBytes);
+                addOptionalArray(row, "researchSources", sources, kMaximumRecordBytes);
+                if (encode(row).size() > kMaximumRecordBytes) throw std::runtime_error("单条能力描述超过保存上限");
                 query.prepare("INSERT INTO cap_record(id,software_id,data) VALUES(?,?,?)"); query.addBindValue(id); query.addBindValue(softwareId); query.addBindValue(encode(row));
                 if (!query.exec()) throw std::runtime_error("保存能力描述失败");
             }

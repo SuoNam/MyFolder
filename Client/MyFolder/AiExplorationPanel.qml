@@ -63,20 +63,26 @@ Rectangle {
     }
     function dirty() { if (!applying) modelDirty = true }
     function withoutSources(value) { return (value || "").replace(/[ \t]*\[[we]\d+\]/g, "") }
+    function withoutReportFiller(value) {
+        // Also clean legacy reports that were already saved before the Worker started filtering them.
+        return value.replace(/(^|[；;。，,])\s*(?:(?:公开|官方|现有|当前)?(?:资料|文档|信息|搜索结果)(?:中)?(?:未|没有|缺少|无|不足以)|(?:目前|尚|还|仍)?(?:无法确认|无法确定|未能确认|未找到|未查到|暂无|没有更多信息))[^；;。，,]*/g, "$1")
+            .replace(/^[；;。，,\s]+|[；;，,\s]+$/g, "")
+    }
     function reportSections(value) {
-        const description = [], usage = []
+        const sections = { description: [], tasks: [], usage: [], requirements: [], local: [] }
+        const headings = { "软件用途": "description", "通用用途": "description", "软件描述": "description", "功能与场景": "tasks",
+            "可做任务": "tasks", "使用方式": "usage", "使用方法": "usage", "通用用法": "usage", "使用条件": "requirements", "本机发现": "local" }
         for (const rawLine of withoutSources(value).split(/\r?\n/)) {
             const line = rawLine.trim()
-            if (!line) continue
-            const method = /^(?:使用方式|使用方法)\s*[:：]\s*(.*)$/.exec(line)
-            if (method) {
-                if (method[1]) usage.push(method[1])
-            } else {
-                const summary = line.replace(/^(?:软件用途|软件描述)\s*[:：]\s*/, "")
-                if (summary) description.push(summary)
-            }
+            if (!line || line === "软件清单中存在该软件记录。") continue
+            const part = /^([^：:]+)\s*[:：]\s*(.*)$/.exec(line)
+            const label = part && part[1].trim()
+            const key = label && Object.prototype.hasOwnProperty.call(headings, label) ? headings[label] : ""
+            const content = withoutReportFiller(key ? part[2] : line)
+            if (content) sections[key || "description"].push(content)
         }
-        return { description: description.join("\n"), usage: usage.join("\n") }
+        for (const key in sections) sections[key] = sections[key].join("\n")
+        return sections
     }
     function displayTime(value) { return value ? Qt.formatDateTime(new Date(value), "yyyy-MM-dd HH:mm:ss") : "" }
     function stateLabel(value) { return ({UNCONFIGURED: qsTr("未配置设备"), LOADING: qsTr("正在恢复"), IDLE: qsTr("就绪"),
@@ -196,8 +202,9 @@ Rectangle {
         id: details; property var value: ({})
         objectName: "softwareCapabilityDetailsDialog"
         readonly property var sections: root.reportSections(value.description)
+        readonly property string verifiedPaths: (value.keyFilePaths || []).join("\n")
         parent: Overlay.overlay; anchors.centerIn: parent; width: Math.min(760, parent ? parent.width - 40 : 760)
-        height: Math.min(540, parent ? parent.height - 40 : 540); modal: true; title: qsTr("软件能力详情")
+        height: Math.min(650, parent ? parent.height - 40 : 650); modal: true; title: qsTr("软件能力详情")
         header: Label {
             text: qsTr("软件能力详情")
             padding: 18; color: Theme.ink; font.pixelSize: 16; font.bold: true
@@ -210,14 +217,20 @@ Rectangle {
             width: detailsScroll.availableWidth
             spacing: 12
             Text { Layout.fillWidth: true; text: details.value.softwareName || details.value.name || ""; textFormat: Text.PlainText; color: Theme.ink; font.pixelSize: 16; font.bold: true; wrapMode: Text.Wrap }
-            Text { Layout.fillWidth: true; text: qsTr("软件描述"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
-            Text { objectName: "softwareDetailDescription"; Layout.fillWidth: true; text: details.sections.description || qsTr("暂无软件描述"); textFormat: Text.PlainText; color: Theme.ink2; wrapMode: Text.Wrap; font.pixelSize: 13 }
-            Text { Layout.fillWidth: true; text: qsTr("使用方法"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
-            Text { objectName: "softwareDetailUsage"; Layout.fillWidth: true; text: details.sections.usage || qsTr("暂无使用方法"); textFormat: Text.PlainText; color: Theme.ink2; wrapMode: Text.Wrap; font.pixelSize: 13 }
-            Text { Layout.fillWidth: true; text: qsTr("关键文件目录"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
+            Text { visible: details.sections.description.length > 0; Layout.fillWidth: true; text: qsTr("软件描述"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
+            Text { objectName: "softwareDetailDescription"; visible: text.length > 0; Layout.fillWidth: true; text: details.sections.description; textFormat: Text.PlainText; color: Theme.ink2; wrapMode: Text.Wrap; font.pixelSize: 13 }
+            Text { visible: details.sections.tasks.length > 0; Layout.fillWidth: true; text: qsTr("功能与场景"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
+            Text { objectName: "softwareDetailTasks"; visible: text.length > 0; Layout.fillWidth: true; text: details.sections.tasks; textFormat: Text.PlainText; color: Theme.ink2; wrapMode: Text.Wrap; font.pixelSize: 13 }
+            Text { visible: details.sections.usage.length > 0; Layout.fillWidth: true; text: qsTr("使用方法"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
+            Text { objectName: "softwareDetailUsage"; visible: text.length > 0; Layout.fillWidth: true; text: details.sections.usage; textFormat: Text.PlainText; color: Theme.ink2; wrapMode: Text.Wrap; font.pixelSize: 13 }
+            Text { visible: details.sections.requirements.length > 0; Layout.fillWidth: true; text: qsTr("使用条件"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
+            Text { objectName: "softwareDetailRequirements"; visible: text.length > 0; Layout.fillWidth: true; text: details.sections.requirements; textFormat: Text.PlainText; color: Theme.ink2; wrapMode: Text.Wrap; font.pixelSize: 13 }
+            Text { visible: details.sections.local.length > 0; Layout.fillWidth: true; text: qsTr("本机发现"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
+            Text { objectName: "softwareDetailLocal"; visible: text.length > 0; Layout.fillWidth: true; text: details.sections.local; textFormat: Text.PlainText; color: Theme.ink2; wrapMode: Text.Wrap; font.pixelSize: 13 }
+            Text { visible: details.verifiedPaths.length > 0; Layout.fillWidth: true; text: qsTr("关键文件路径"); color: Theme.ink; font.bold: true; font.pixelSize: 12 }
             TextArea { objectName: "softwareDetailPaths"
-                Layout.fillWidth: true; readOnly: true; selectByMouse: true
-                text: (details.value.keyFilePaths || []).join("\n") || qsTr("暂无关键文件路径"); textFormat: Text.PlainText; wrapMode: TextEdit.WrapAnywhere
+                visible: text.length > 0; Layout.fillWidth: true; readOnly: true; selectByMouse: true
+                text: details.verifiedPaths; textFormat: Text.PlainText; wrapMode: TextEdit.WrapAnywhere
                 color: Theme.ink2; font.pixelSize: 12; background: Rectangle { color: Theme.sunken; radius: Theme.radiusSm }
             }
         } }

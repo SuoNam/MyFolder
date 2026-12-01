@@ -502,7 +502,8 @@ QJsonObject LocalExecutionGateway::inspectHealthFile(const QString &path, bool r
 #endif
     return fact;
 }
-QJsonObject LocalExecutionGateway::evidence() const {
+QJsonObject LocalExecutionGateway::evidence(const QString &jobId) const {
+    if (m_jobId.isEmpty() || jobId != m_jobId) return {};
     auto facts = m_evidence;
     if (!m_healthProbe || m_cancelling) return facts;
     // These are local, deterministic facts. The AI cannot nominate an arbitrary full path.
@@ -959,8 +960,12 @@ void LocalExecutionGateway::cancel() {
     emit statusChanged(status());
 }
 void LocalExecutionGateway::end() {
-    cancel(); m_jobId.clear(); m_root.clear(); m_entry.clear(); m_healthFile.clear();
-    m_researchRoots.clear(); m_researchExclusions.clear();
+    m_jobId.clear(); m_root.clear(); m_entry.clear(); m_healthFile.clear(); m_softwareName.clear();
+    m_researchRoots.clear(); m_researchExclusions.clear(); m_seenCorrelations.clear();
+    m_evidence = {}; m_toolCount = 0;
+    m_healthProbe = false; m_allowExecution = false; m_softwareResearch = false;
+    m_metadataOnly = false; m_hadInstallLocation = false; m_launchBlocked = false;
+    cancel();
 }
 bool LocalExecutionGateway::approve(const QString &taskId) {
     if (m_cancelling || !m_tasks.contains(taskId) || m_approval.value("taskId").toString() != taskId) return false;

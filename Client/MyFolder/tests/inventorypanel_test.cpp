@@ -254,7 +254,7 @@ void InventoryPanelTest::aiPanelKeepsSecretsBlankAndStartsSelectedSoftware()
     auto softwareDetails = object->findChild<QObject *>("softwareCapabilityDetailsDialog");
     QVERIFY(softwareDetails);
     QVERIFY(softwareDetails->setProperty("value", QVariantMap{{"softwareName", "Example Tool"},
-        {"description", "软件用途：查看文档 [w1]。\r\n使用方式：打开文件 [w1][w2]\r\n使用方法：点击打印 [w2]"},
+        {"description", "软件用途：查看文档 [w1]。\r\n功能与场景：打印选定页面 [w12]\r\n使用方式：公开资料未给出明确的界面操作步骤；打开文件 [w1][w2]\r\n使用方法：点击打印 [w2]\r\n使用条件：需要已配置的打印机 [w2]\r\n本机发现：example.exe（文件已核对） [e2]"},
         {"keyFilePaths", QStringList{"C:/Example/example.exe"}},
         {"researchSources", QVariantList{QVariantMap{{"id", "w1"}, {"title", "Hidden source title"}}}},
         {"evidenceRefs", QStringList{"job:e1"}}, {"healthAssessment", "Hidden health assessment"}}));
@@ -263,15 +263,26 @@ void InventoryPanelTest::aiPanelKeepsSecretsBlankAndStartsSelectedSoftware()
     const auto summaryText = softwareDetails->findChild<QObject *>("softwareDetailDescription");
     const auto usageText = softwareDetails->findChild<QObject *>("softwareDetailUsage");
     const auto pathsText = softwareDetails->findChild<QObject *>("softwareDetailPaths");
-    QVERIFY(summaryText && usageText && pathsText);
+    const auto tasksText = softwareDetails->findChild<QObject *>("softwareDetailTasks");
+    const auto termsText = softwareDetails->findChild<QObject *>("softwareDetailRequirements");
+    const auto localText = softwareDetails->findChild<QObject *>("softwareDetailLocal");
+    QVERIFY(summaryText && usageText && pathsText && tasksText && termsText && localText);
     QCOMPARE(summaryText->property("text").toString(), QString("查看文档。"));
     QCOMPARE(usageText->property("text").toString(), QString("打开文件\n点击打印"));
     QCOMPARE(pathsText->property("text").toString(), QString("C:/Example/example.exe"));
+    QCOMPARE(tasksText->property("text").toString(), QString("打印选定页面"));
+    QCOMPARE(termsText->property("text").toString(), QString("需要已配置的打印机"));
+    QCOMPARE(localText->property("text").toString(), QString("example.exe（文件已核对）"));
     for (const auto child : softwareDetails->findChildren<QObject *>()) {
         const auto text = child->property("text").toString();
         QVERIFY(!text.contains("Hidden source title") && !text.contains("Hidden health assessment"));
         QVERIFY(!text.contains("目录证据") && !text.contains("最近能力版本"));
     }
+    QVERIFY(softwareDetails->setProperty("value", QVariantMap{{"softwareName", "Legacy Tool"},
+        {"description", "软件用途：查看文档 [w1]\n使用方法：公开资料未给出明确的界面操作步骤 [w2]。"}}));
+    QTRY_VERIFY(!usageText->property("visible").toBool());
+    QTRY_VERIFY(!pathsText->property("visible").toBool());
+    QVERIFY(usageText->property("text").toString().isEmpty());
     QVERIFY(QMetaObject::invokeMethod(softwareDetails, "close"));
     auto feedback = object->findChild<QObject *>("capabilityActionFeedback");
     QVERIFY(feedback);

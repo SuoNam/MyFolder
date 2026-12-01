@@ -19,7 +19,7 @@ public:
     void cancel();
     void end();
     bool busy() const { return !m_tasks.isEmpty(); }
-    QJsonObject evidence() const;
+    QJsonObject evidence(const QString &jobId) const;
     QJsonArray researchScopes() const;
     QJsonObject status() const;
     bool approve(const QString &taskId);
