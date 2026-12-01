@@ -13,7 +13,7 @@ from unittest.mock import patch
 import httpx
 from myfolder_worker.models import Job, WorkerError
 from myfolder_worker.model_client import ModelClient
-from myfolder_worker.flow import ExplorationFlow, parse_plain_tool, redact_value
+from myfolder_worker.flow import ExplorationFlow, parse_plain_tool, redact_value, research_preview
 from myfolder_worker.main import strict_json
 
 
@@ -178,8 +178,8 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             'CHECK: {"scope":"program_files","paths":["Vendor/App/app.exe"]}',
             'READ_METADATA: {"path":"Vendor/App/plugins/acme/build-info.json"}',
             'READ_METADATA: {"scope":"program_files","path":"Vendor/App/plugins/acme/build-info.json"}',
-            "## 本机组件\n本机找到程序文件，尚未验证运行 [e2]。\n"
-            "插件元数据显示版本为 2.1 [e3]。\n"
+            "本机发现：app.exe [e2]\n"
+            "本机发现：acme [e3]\n"
             "使用方式：打开文件后选择解压 [w1]\n"
             "臆造用法 [w9]\n臆造组件 [e99]\n关键文件路径：C:/fake/app.exe [e2]"
         ]
@@ -212,7 +212,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _:None).run()
         self.assertEqual(events, ["model", "search", "model", "model", "list_files", "model", "check_files",
                                   "model", "model", "read_metadata", "model"])
-        self.assertEqual(result["description"], "本机组件：\n本机找到程序文件，尚未验证运行 [e2]。\n插件元数据显示版本为 2.1 [e3]。\n使用方式：打开文件后选择解压 [w1]")
+        self.assertEqual(result["description"], "本机发现：app.exe（文件已核对） [e2]\n本机发现：acme（清单声明，版本 2.1） [e3]\n通用用法：打开文件后选择解压 [w1]")
         self.assertEqual(result["capabilities"][0]["evidenceIds"], ["e2", "e3"])
         self.assertEqual(result["capabilities"][0]["availability"], "UNKNOWN")
         self.assertEqual(result["researchSources"], [{"id":"w1","url":"https://docs.example.com/app","title":"Official usage"}])
@@ -235,6 +235,59 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error.exception.code, "MODEL_TOOL_REQUEST_INVALID")
         with self.assertRaises(WorkerError):
             parse_plain_tool(request, "CHECK_AVAILABILITY", True)
+
+    def test_list_cursor_requires_automatic_research_and_preview_keeps_complete_rows(self):
+        next_page = 'LIST: {"path":".","cursor":"fixture-cursor"}'
+        self.assertEqual(parse_plain_tool(next_page, "EXPLORE", True, research=True, allow_find=True)["arguments"],
+                         {"scope": "software", "relativePath": ".", "cursor": "fixture-cursor"})
+        for kind, research, automatic in (("CHECK_AVAILABILITY", False, False), ("EXPLORE", True, False)):
+            with self.assertRaises(WorkerError):
+                parse_plain_tool(next_page, kind, True, research=research, allow_find=automatic)
+        with self.assertRaises(WorkerError):
+            parse_plain_tool('FIND: {"path":".","name":"plugins","cursor":22}', "EXPLORE", True, research=True, allow_find=True)
+        rows = [{"name": ("组件" * 115) + str(i), "type": "DIRECTORY"} for i in range(80)]
+        preview, was_compacted = research_preview({"entries": rows, "hasMore": True, "nextCursor": "fixture-cursor"}, "")
+        self.assertTrue(was_compacted)
+        decoded = json.loads(preview)
+        self.assertTrue(decoded["previewOmitted"])
+        self.assertTrue(decoded["hasMore"])
+        self.assertEqual(decoded["nextCursor"], "fixture-cursor")
+        self.assertEqual(decoded["entries"], rows[:decoded["visibleRows"]])
+
+    async def test_repeated_lookup_prompts_for_new_evidence_and_allows_continuation(self):
+        job = self.job(automatic=True, plainDescription=True, researchSoftware=True, researchScopes=["software"])
+        calls = []
+
+        async def provider(request):
+            if request.url.path.endswith("/tools/search"):
+                return httpx.Response(200, json={"results": [{
+                    "title": "Docs", "url": "https://docs.example.com/tool", "summary": "Tool docs"}]})
+            messages = json.loads(request.content)["messages"]
+            payload = json.loads(messages[1]["content"])
+            if "kind" not in payload:
+                reply = "COMPONENTS"
+            elif not payload["toolResults"]:
+                reply = "LIST: ."
+            elif len(payload["toolResults"]) == 2:
+                self.assertTrue(payload["hasLocalFacts"])
+                reply = "本机发现：second [e2]"
+            elif len(messages) > 2:
+                self.assertIn("已执行同一个工具请求", messages[-1]["content"])
+                reply = 'LIST: {"path":".","cursor":"fixture-cursor"}'
+            else:
+                reply = 'LIST: {"scope":"software","path":"."}'
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+
+        async def tool(_, args, __):
+            calls.append(args)
+            second = bool(args.get("cursor"))
+            return {"ok": True, "data": {"entries": [{"name": "second" if second else "first", "type": "DIRECTORY"}],
+                                         "hasMore": not second, "nextCursor": "" if second else "fixture-cursor"}}
+
+        result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, lambda _: None).run()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["cursor"], "fixture-cursor")
+        self.assertEqual(result["description"], "本机发现：second（目录中发现） [e2]")
 
     def test_find_validates_bounded_relative_search_and_denies_other_stages(self):
         request = 'FIND: {"path":"envs","scope":"scan_2","name":"conda-meta","kind":"DIRECTORY","depth":6}'
@@ -297,7 +350,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                         elif n < cap:
                             answer = f'CHECK: {{"scope":"scan_2","paths":["{root}/package-{n}.json"]}}'
                         else:
-                            answer = f"发现独立环境 [e1]，核对清单中的实际 OpenCV 版本 [e2]。\n也检查了末尾组件 [e{cap}]。"
+                            answer = f"本机发现：vision [e1]\n本机发现：opencv [e2]\n本机发现：package-{cap - 1}.json [e{cap}]"
                     return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
 
                 async def tool(name, args, _):
@@ -351,7 +404,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload["webSources"], [])
                 reply = 'RUN: {"program":"example.exe","arguments":["--version"]}'
                 if len(payload["toolResults"]) >= 2:
-                    reply = "本机发现插件目录 [e1]，插件版本为 2.1 [e2]。"
+                    reply = "本机发现：plugins [e1]\n本机发现：example [e2]"
                 elif payload["toolResults"]:
                     reply = 'READ_METADATA: {"path":"plugins/example/release-info.json"}'
                 elif len(messages) > 2:
@@ -368,7 +421,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
         result = await ExplorationFlow(job, ModelClient(job, httpx.MockTransport(provider)), tool, progress.append).run()
         self.assertEqual(actions, ["list_files", "read_metadata"])
-        self.assertEqual(result["description"], "本机发现插件目录 [e1]，插件版本为 2.1 [e2]。")
+        self.assertEqual(result["description"], "本机发现：plugins（目录中发现） [e1]\n本机发现：example（清单声明，版本 2.1） [e2]")
         self.assertEqual(result["researchWarning"], "WEB_SEARCH_HTTP_ERROR")
         warning, = [event for event in progress if event["stage"] == "WEB_RESEARCH_UNAVAILABLE"]
         self.assertIn("HTTP 503", warning["message"])
@@ -426,7 +479,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(max(input_bytes), 24000)
         self.assertEqual(result["usage"]["tokens"], 60000)
         self.assertEqual(calls, ["list_files", "list_files", "list_files"])
-        self.assertEqual(result["description"], "软件用途：管理文档 [w1]")
+        self.assertEqual(result["description"], "通用用途：管理文档 [w1]")
 
     async def test_each_software_explores_after_its_own_search_without_waiting_for_others(self):
         slow_started, release_slow_search = asyncio.Event(), asyncio.Event()

@@ -91,11 +91,19 @@ class CapabilityDescription(StrictModel):
         return value
 
 
+class ResearchComponent(StrictModel):
+    name: str = Field(min_length=1, max_length=120)
+    kind: Literal["ENVIRONMENT", "EXTENSION", "MODEL", "COMPONENT", "ENTRY_POINT"]
+    description: str = Field(default="", max_length=240)
+    evidenceIds: list[str] = Field(min_length=1, max_length=4)
+
+
 class FinishDecision(StrictModel):
     action: Literal["finish"]
     description: str = Field(max_length=8192)
     identifiedAs: IdentityInference
     capabilities: list[CapabilityDescription] = Field(default_factory=list, max_length=32)
+    researchComponents: list[ResearchComponent] | None = Field(default=None, max_length=16)
 
 
 class WorkerError(Exception):

@@ -13,12 +13,14 @@
 #include <QSqlQuery>
 #include <QUuid>
 #include <QSet>
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
 constexpr int kAutomaticResearchProofs = 32;
 constexpr int kOrdinaryAnalysisProofs = 16;
 constexpr int kMaximumAnalysisProfileBytes = 32 * 1024;
+constexpr qsizetype kMaximumResearchComponents = 16;
 QByteArray encode(const QJsonObject &value) { return QJsonDocument(value).toJson(QJsonDocument::Compact); }
 QString hash(const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); }
 QJsonObject failure(const QString &error) { return {{"ok", false}, {"error", error}}; }
@@ -101,39 +103,183 @@ bool knownResearchScope(const QString &scope) {
     return QStringList{"software", "program_files", "program_files_x86", "opt", "usr_bin", "usr_local_bin", "usr_share", "usr_lib"}.contains(scope)
         || configuredScope.match(scope).hasMatch();
 }
-QJsonArray structureFromProofs(const QJsonObject &proofs) {
-    QJsonArray directories;
+bool usefulRelativePath(const QString &path) {
+    return !path.isEmpty() && path != "." && path.size() <= 512 && !QDir::isAbsolutePath(path)
+        && !path.contains(':') && !path.contains('\\') && !path.contains(QChar::Null)
+        && !path.split('/').contains("..");
+}
+
+QJsonObject componentEvidence(const QJsonObject &proof, const QString &id, const QString &componentName, const QString &componentKind) {
+    if (!proof.value("ok").toBool()) return {};
+    const auto data = proof.value("data").toObject();
+    const auto request = proof.value("request").toObject().value("arguments").toObject();
+    const auto scope = data.value("scope").toString(request.value("scope").toString("software"));
+    if (!knownResearchScope(scope)) return {};
+    const auto anchor = [&](const QString &kind, const QString &path = {}) {
+        QJsonObject result{{"id", id}, {"kind", kind}, {"scope", scope}};
+        if (usefulRelativePath(path)) result.insert("relativePath", path);
+        return result;
+    };
+    const auto target = componentName.toCaseFolded();
+    const auto matchesName = [&](const QString &path) {
+        if (!usefulRelativePath(path)) return false;
+        const auto folded = path.toCaseFolded();
+        if (folded == target) return true;
+        for (const auto &segment : folded.split('/'))
+            if (segment == target || segment.startsWith(target + '.') || segment.startsWith(target + '-')
+                || segment.startsWith(target + '_')) return true;
+        return false;
+    };
+    const auto tool = proof.value("tool").toString();
+    const auto entryPoint = componentKind == "ENTRY_POINT";
+    if (tool == "list_files") {
+        const auto parent = data.value("relativeDirectory").toString(request.value("relativePath").toString("."));
+        for (const auto &item : data.value("entries").toArray()) {
+            const auto entry = item.toObject();
+            const auto name = entry.value("name").toString();
+            const auto type = entry.value("type").toString();
+            if (!usefulRelativePath(name) || name.contains('/') || name.startsWith('.')
+                || entry.value("hidden").toBool() || entry.value("symbolicLink").toBool()
+                || (type != "FILE" && (type != "DIRECTORY" || entryPoint))) continue;
+            const auto relative = parent == "." || parent.isEmpty() ? name : parent + '/' + name;
+            if (matchesName(entryPoint ? name : relative)) return anchor("OBSERVED_DIRECTORY_ENTRY", relative);
+        }
+    } else if (tool == "find_files" && proof.value("code").toString() == "RESEARCH_FILES_FOUND") {
+        for (const auto &item : data.value("matches").toArray()) {
+            const auto match = item.toObject();
+            const auto type = match.value("type").toString();
+            const auto relative = match.value("relativePath").toString();
+            if ((type != "FILE" && (type != "DIRECTORY" || entryPoint)) || !usefulRelativePath(relative)) continue;
+            if (matchesName(entryPoint ? QFileInfo(relative).fileName() : relative)) return anchor("OBSERVED_PATH", relative);
+        }
+    } else if (tool == "check_files" && proof.value("code").toString() == "RESEARCH_FILES_CHECKED") {
+        for (const auto &item : data.value("files").toArray()) {
+            const auto file = item.toObject();
+            const auto relative = file.value("relativePath").toString();
+            if (file.value("state").toString() != "PRESENT" || !usefulRelativePath(relative)) continue;
+            if (matchesName(entryPoint ? QFileInfo(relative).fileName() : relative)) return anchor("OBSERVED_FILE", relative);
+        }
+    } else if (!entryPoint && tool == "read_metadata" && proof.value("code").toString() == "RESEARCH_METADATA_READ"
+               && usefulRelativePath(data.value("relativePath").toString())) {
+        const auto matchesMetadata = [&](const QJsonObject &metadata) {
+            return metadata.value("name").toString().toCaseFolded() == target
+                || metadata.value("id").toString().toCaseFolded() == target;
+        };
+        const auto path = data.value("relativePath").toString();
+        if (matchesMetadata(data)) return anchor("MANIFEST_DECLARATION", path);
+        for (const auto &key : {"metadata", "package", "plugin", "extension", "model", "environment"})
+            if (matchesMetadata(data.value(key).toObject())) return anchor("MANIFEST_DECLARATION", path);
+        // A declaration in a component list is a useful lead, unlike the dependency requirements.
+        for (const auto &key : {"components", "plugins", "extensions", "models", "environments"})
+            for (const auto &item : data.value(key).toArray())
+                if (matchesMetadata(item.toObject()) || item.toString().toCaseFolded() == target)
+                    return anchor("MANIFEST_DECLARATION", path);
+    }
+    return {};
+}
+
+QJsonArray researchComponents(const QJsonObject &context, const QJsonObject &analysis, const QJsonObject &proofs) {
+    static const QRegularExpression evidenceId(R"(\Ae[1-9][0-9]{0,9}\z)");
+    static const QRegularExpression url(R"(\b[a-z][a-z0-9+.-]*://)", QRegularExpression::CaseInsensitiveOption);
+    const auto safe = [](const QString &value, int limit) {
+        return !value.isEmpty() && value.size() <= limit && !value.contains(QChar::Null)
+            && modelContextText(value, limit) == value.trimmed() && !url.match(value).hasMatch();
+    };
+    QJsonArray accepted;
+    if (context.value("kind").toString() != "EXPLORE" || !context.value("shareToolOutput").toBool()) return accepted;
     QSet<QString> seen;
-    for (const auto &value : proofs) {
-        const auto proof = value.toObject();
+    const auto supplied = analysis.value("researchComponents").toArray();
+    for (const auto &value : supplied) {
+        if (accepted.size() >= kMaximumResearchComponents) break;
+        const auto component = value.toObject();
+        const auto name = component.value("name").toString().simplified();
+        const auto kind = component.value("kind").toString();
+        const auto identity = kind + ':' + name.toCaseFolded();
+        const auto refs = component.value("evidenceIds").toArray();
+        if (!safe(name, 120) || !QStringList{"ENVIRONMENT", "EXTENSION", "MODEL", "COMPONENT", "ENTRY_POINT"}.contains(kind)
+            || seen.contains(identity) || refs.isEmpty() || refs.size() > 4) continue;
+        QJsonArray localEvidence;
+        QSet<QString> seenIds;
+        for (const auto &ref : refs) {
+            const auto id = ref.toString();
+            if (!evidenceId.match(id).hasMatch() || seenIds.contains(id)) continue;
+            const auto observation = componentEvidence(proofs.value(id).toObject(), id, name, kind);
+            if (observation.isEmpty()) continue;
+            localEvidence.append(observation);
+            seenIds.insert(id);
+        }
+        if (localEvidence.isEmpty()) continue;
+        QJsonObject fact{{"name", name}, {"kind", kind}, {"evidence", localEvidence}};
+        const auto description = component.value("description").toString().trimmed();
+        if (safe(description, 240)) fact.insert("description", description);
+        accepted.append(fact);
+        seen.insert(identity);
+    }
+    return accepted;
+}
+
+QJsonArray structureFromProofs(const QJsonObject &proofs) {
+    struct Directory {
+        QJsonObject summary;
+        QJsonArray entries;
+        QSet<QString> names;
+        QString cursor;
+        bool truncated = false;
+    };
+    QList<Directory> observations;
+    QHash<QString, qsizetype> byPath;
+    auto ids = proofs.keys();
+    // e10 sorts before e2 as text. Replay pagination in operation order.
+    const auto number = [](const QString &key) { return (key.startsWith('e') ? key.mid(1) : key).toInt(); };
+    std::stable_sort(ids.begin(), ids.end(), [&](const QString &a, const QString &b) { return number(a) < number(b); });
+    for (const auto &id : ids) {
+        const auto proof = proofs.value(id).toObject();
         if (!proof.value("ok").toBool() || proof.value("tool").toString() != "list_files") continue;
         const auto args = proof.value("request").toObject().value("arguments").toObject();
-        const auto scope = args.value("scope").toString("software");
+        const auto data = proof.value("data").toObject();
+        const auto scope = data.value("scope").toString(args.value("scope").toString("software"));
         if (!knownResearchScope(scope)) continue;
-        auto relative = QDir::fromNativeSeparators(args.value("relativePath").toString());
+        auto relative = QDir::fromNativeSeparators(data.value("relativeDirectory").toString(args.value("relativePath").toString()));
         relative = QDir::cleanPath(relative.isEmpty() ? "." : relative);
         const auto identity = scope + ':' + relative;
         if (relative.size() > 256 || QDir::isAbsolutePath(relative) || relative.contains(':') ||
-            relative.split('/').contains("..") || relative.contains('\\') || seen.contains(identity)) continue;
-        const auto data = proof.value("data").toObject();
-        QJsonArray entries;
-        const auto supplied = data.value("entries").toArray();
-        for (const auto &item : supplied) {
+            relative.split('/').contains("..") || relative.contains('\\')) continue;
+        const auto suppliedCursor = args.value("cursor").toString();
+        const auto found = byPath.constFind(identity);
+        if (found != byPath.cend()) {
+            const auto &previous = observations.at(found.value());
+            if (suppliedCursor.isEmpty() || previous.cursor != suppliedCursor) continue;
+        } else {
+            if (observations.size() >= 6 || !suppliedCursor.isEmpty()) continue;
+            QJsonObject summary{{"relativeDirectory", relative}};
+            if (scope != "software") summary.insert("scope", scope);
+            byPath.insert(identity, observations.size());
+            observations.append(Directory{summary, {}, {}, {}, false});
+        }
+        auto &directory = observations[byPath.value(identity)];
+        directory.cursor = data.value("nextCursor").toString();
+        directory.truncated = directory.truncated || data.value("truncated").toBool();
+        for (const auto &item : data.value("entries").toArray()) {
             const auto row = item.toObject();
             const auto name = row.value("name").toString();
             const auto kind = row.value("type").toString();
-            if (name.isEmpty() || name.startsWith('.') || name.contains('/') || name.contains('\\') || name.contains(':')
+            if (!usefulRelativePath(name) || name.startsWith('.') || name.contains('/')
                 || row.value("hidden").toBool() || row.value("symbolicLink").toBool() || !QStringList{"DIRECTORY", "FILE"}.contains(kind)) continue;
-            entries.append(QJsonObject{{"name", name.left(96)}, {"type", kind}});
-            if (entries.size() >= 16) break;
+            if (directory.names.contains(name)) continue;
+            if (directory.entries.size() >= 16) { directory.truncated = true; break; }
+            directory.entries.append(QJsonObject{{"name", name.left(96)}, {"type", kind}});
+            directory.names.insert(name);
         }
-        QJsonObject dir{{"relativeDirectory", relative}, {"entries", entries},
-            {"truncated", bool(data.value("truncated").toBool() || entries.size() < supplied.size())}};
-        if (scope != "software") dir.insert("scope", scope);
+        if (data.value("hasMore").toBool() && directory.cursor.isEmpty()) directory.truncated = true;
+    }
+    QJsonArray directories;
+    for (const auto &directory : observations) {
+        auto dir = directory.summary;
+        dir.insert("entries", directory.entries);
+        dir.insert("truncated", directory.truncated || !directory.cursor.isEmpty());
         QJsonArray next = directories; next.append(dir);
         if (encode(QJsonObject{{"directories", next}}).size() > 4500) break;
-        directories = next; seen.insert(identity);
-        if (directories.size() >= 6) break;
+        directories = next;
     }
     return directories;
 }
@@ -144,7 +290,7 @@ void validate(const QJsonObject &context, const QJsonObject &analysis, const QJs
     if (context.contains("automatic") && !context.value("automatic").isBool()) throw std::runtime_error("自动探索标记无效");
     if (!QStringList{"IDENTIFY", "EXPLORE"}.contains(context.value("kind").toString()) || !context.value("shareToolOutput").isBool()) throw std::runtime_error("分析上下文无效");
     text(context, "model", 128, false); text(context, "provider", 2048, false); text(context, "rootPath", 2048, false);
-    fields(analysis, {"description", "identifiedAs", "capabilities", "softwareId", "evidence", "steps", "usage", "researchSources", "researchWarning"});
+    fields(analysis, {"description", "identifiedAs", "capabilities", "softwareId", "evidence", "steps", "usage", "researchSources", "researchWarning", "researchComponents"});
     if (analysis.contains("researchWarning") &&
         !QStringList{"WEB_SEARCH_QUERY_INVALID", "WEB_SEARCH_HTTP_ERROR", "WEB_SEARCH_TIMEOUT", "WEB_SEARCH_CONNECTION_FAILED",
                      "WEB_SEARCH_RESPONSE_INVALID", "WEB_SEARCH_NO_EVIDENCE"}.contains(analysis.value("researchWarning").toString()))
@@ -344,6 +490,8 @@ QJsonObject CapabilityStore::previousExploration(const QString &path, const QJso
         if (capabilities.size() >= 8) break;
     }
     context.insert("capabilities", capabilities);
+    const auto components = profile.value("researchComponents").toArray();
+    if (!components.isEmpty()) context.insert("components", components);
     auto directories = profile.value("directoryObservations").toArray();
     // Upgrade existing catalogs without re-running the original exploration.
     if (!profile.contains("directoryObservations") && profile.value("shareToolOutput").toBool() &&
@@ -430,6 +578,16 @@ QJsonObject CapabilityStore::saveAnalysis(const QString &path, const QJsonObject
         if (!keyPaths.isEmpty()) {
             profile.insert("keyFilePaths", keyPaths);
             profile.insert("verifiedFileObservations", relativeResearchObservations(proofs));
+        }
+        QJsonArray components;
+        for (const auto &component : researchComponents(context, analysis, proofs)) {
+            auto next = components;
+            next.append(component);
+            auto expanded = profile;
+            expanded.insert("researchComponents", next);
+            if (encode(expanded).size() > kMaximumAnalysisProfileBytes) break;
+            components = std::move(next);
+            profile = std::move(expanded);
         }
         if (context.value("shareToolOutput").toBool()) {
             const auto files = foundResearchObservations(proofs);

@@ -21,7 +21,7 @@
 namespace {
 constexpr qint64 kProgramCheckTtlMs = 12 * 60 * 60 * 1000;
 constexpr int kModelConnectionTestTimeoutMs = 120000;
-constexpr int kResearchObservationVersion = 5;
+constexpr int kResearchObservationVersion = 6;
 constexpr qsizetype kRecentFailures = 80;
 constexpr qint64 kFailureLogBytes = 1024 * 1024;
 QString researchScopeFingerprint(const QJsonObject &scope) {
@@ -926,7 +926,11 @@ QJsonObject AiService::page(int offset, int limit, const QString &softwareId) co
     }
     for (const auto &value : m_catalog.value("analyses").toArray()) {
         if (analyses.size() >= 10) break;
-        if (softwareId.isEmpty() || value.toObject().value("softwareId").toString() == softwareId) analyses.append(value);
+        auto profile = value.toObject();
+        if (softwareId.isEmpty() || profile.value("softwareId").toString() == softwareId) {
+            profile.remove("researchComponents"); // Internal handoff; the details pane keeps its current summary.
+            analyses.append(profile);
+        }
     }
     return {{"rows", rows}, {"analyses", analyses}, {"offset", start}, {"softwareId", softwareId}, {"nextOffset", start + rows.size()}, {"total", matched}, {"revision", qint64(m_viewRevision)}};
 }

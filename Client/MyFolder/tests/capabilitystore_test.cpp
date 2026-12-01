@@ -16,6 +16,8 @@ private slots:
     void reusesOnlyTheMatchingSoftwareExploration();
     void savesOnlyLocalResearchProofPaths();
     void savesDeepResearchEvidenceForLaterVerification();
+    void handsOffOnlyLocallyBackedComponentsForMatchedSoftware();
+    void handsOffObservedDirectoryPagesWithoutClaimingMissingPages();
 };
 static auto flag(bool value = false) { return std::make_shared<std::atomic_bool>(value); }
 static QJsonObject context() { return {{"softwareId", "software-A"}, {"jobId", QUuid::createUuid().toString(QUuid::WithoutBraces)},
@@ -212,6 +214,113 @@ void CapabilityStoreTest::savesDeepResearchEvidenceForLaterVerification() {
     QVERIFY(previous.contains(deepPath.toUtf8()));
     QVERIFY(!previous.contains("do-not-export"));
     QVERIFY(!previous.contains(fixture.path().toUtf8()));
+}
+void CapabilityStoreTest::handsOffOnlyLocallyBackedComponentsForMatchedSoftware() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    const auto db = fixture.filePath("capabilities.sqlite");
+    const QJsonObject software{{"softwareId", "software-A"}, {"name", "Example"}, {"version", "1"}};
+    auto ctx = context();
+    ctx.insert("softwareFingerprint", CapabilityStore::softwareFingerprint(software));
+    ctx.insert("automatic", true);
+    const auto event = [](const QString &tool, const QString &code, QJsonObject data, bool ok = true) {
+        return QJsonObject{{"tool", tool}, {"ok", ok}, {"code", code}, {"data", data}};
+    };
+    const auto component = [](const QString &name, const QString &kind, const QJsonArray &ids, const QString &description = {}) {
+        return QJsonObject{{"name", name}, {"kind", kind}, {"evidenceIds", ids}, {"description", description}};
+    };
+    const auto directory = [](const QString &name) { return QJsonObject{{"name", name}, {"type", "DIRECTORY"}}; };
+    const auto file = [](const QString &path, const QString &state) { return QJsonObject{{"relativePath", path}, {"state", state}}; };
+    const QJsonObject events{
+        {"e1", event("list_files", "OK", {{"entries", QJsonArray{directory("vision"), directory("analysis")}}})},
+        {"e2", event("read_metadata", "RESEARCH_METADATA_READ", {{"scope", "software"}, {"manifestKind", "JSON"},
+            {"relativePath", "package.json"}, {"extensions", QJsonArray{QJsonObject{{"name", "Notebook Tools"}}}},
+            {"declaredDependencies", QJsonArray{QJsonObject{{"name", "torch"}}}}})},
+        {"e3", event("check_files", "RESEARCH_FILES_CHECKED", {{"scope", "software"}, {"files", QJsonArray{file("missing.exe", "MISSING")}}})},
+        {"e4", event("find_files", "RESEARCH_FILES_FOUND", {{"scope", "software"}, {"matches", QJsonArray{}}})},
+        {"e5", event("find_files", "RESEARCH_FILES_FOUND", {{"scope", "scan_1"},
+            {"matches", QJsonArray{QJsonObject{{"relativePath", "models/resnet.onnx"}, {"type", "FILE"}}}}})},
+        {"e6", event("check_files", "RESEARCH_FILES_CHECKED", {{"scope", "scan_1"}, {"files", QJsonArray{file("models/resnet.onnx", "PRESENT")}}})},
+        {"e7", event("list_files", "OK", {{"entries", QJsonArray{directory(".hidden")}}})},
+        {"e8", event("list_files", "TOOL_PATH_DENIED", {{"entries", QJsonArray{directory("denied")}}}, false)}
+    };
+    auto summary = analysis();
+    summary.insert("researchComponents", QJsonArray{
+        component("vision", "ENVIRONMENT", QJsonArray{"e1", "e1"}, "Image analysis environment"),
+        component("analysis", "ENVIRONMENT", QJsonArray{"e1", "e99"}),
+        component("Notebook Tools", "EXTENSION", QJsonArray{"e2"}, "Declared extension"),
+        component("resnet.onnx", "MODEL", QJsonArray{"e5", "e6"}, "Path C:/secret/model"),
+        component("invalid", "EXTENSION", QJsonArray{"e3", "e4", "e7", "e8"}),
+        component("invented", "COMPONENT", QJsonArray{"e99"}),
+        component("invented", "COMPONENT", QJsonArray{"e1", "e2", "e5", "e6"}),
+        component("torch", "COMPONENT", QJsonArray{"e2"}),
+        component("vision", "ENTRY_POINT", QJsonArray{"e1"}),
+        component("nondisplay", "COMPONENT", QJsonArray{"w1"}),
+        component("C:/secret", "MODEL", QJsonArray{"e5"}),
+        component("https://example.org", "MODEL", QJsonArray{"e5"}),
+        component("Vision", "ENVIRONMENT", QJsonArray{"e1"})
+    });
+    const auto saved = CapabilityStore::saveAnalysis(db, ctx, summary, events, flag());
+    QVERIFY2(saved["ok"].toBool(), qPrintable(saved["error"].toString()));
+    QCOMPARE(saved["records"].toArray().size(), 1);
+    QVERIFY(!saved["records"].toArray().first().toObject().contains("researchComponents"));
+    const auto reloaded = CapabilityStore::load(db);
+    const auto contextForHealth = CapabilityStore::previousExploration(db, reloaded, software);
+    const auto components = contextForHealth["components"].toArray();
+    QCOMPARE(components.size(), 4);
+    QCOMPARE(components[0].toObject()["name"].toString(), QString("vision"));
+    QCOMPARE(components[0].toObject()["description"].toString(), QString("Image analysis environment"));
+    QCOMPARE(components[0].toObject()["evidence"].toArray().size(), 1);
+    QCOMPARE(components[0].toObject()["evidence"].toArray().first().toObject()["relativePath"].toString(), QString("vision"));
+    QCOMPARE(components[1].toObject()["name"].toString(), QString("analysis"));
+    QCOMPARE(components[1].toObject()["evidence"].toArray().size(), 1);
+    QCOMPARE(components[2].toObject()["evidence"].toArray().first().toObject()["kind"].toString(), QString("MANIFEST_DECLARATION"));
+    QCOMPARE(components[2].toObject()["evidence"].toArray().first().toObject()["relativePath"].toString(), QString("package.json"));
+    QCOMPARE(components[3].toObject()["evidence"].toArray()[0].toObject()["kind"].toString(), QString("OBSERVED_PATH"));
+    QCOMPARE(components[3].toObject()["evidence"].toArray()[0].toObject()["scope"].toString(), QString("scan_1"));
+    QCOMPARE(components[3].toObject()["evidence"].toArray()[0].toObject()["relativePath"].toString(), QString("models/resnet.onnx"));
+    QCOMPARE(components[3].toObject()["evidence"].toArray()[1].toObject()["kind"].toString(), QString("OBSERVED_FILE"));
+    QVERIFY(!components[3].toObject().contains("description"));
+    auto changed = software; changed.insert("version", "2");
+    QVERIFY(CapabilityStore::previousExploration(db, reloaded, changed).isEmpty());
+
+    // A successful replacement has its own evidence namespace; old components cannot bleed into it.
+    ctx.insert("jobId", QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const auto replaced = CapabilityStore::saveAnalysis(db, ctx, analysis(), events, flag());
+    QVERIFY2(replaced["ok"].toBool(), qPrintable(replaced["error"].toString()));
+    QVERIFY(!CapabilityStore::previousExploration(db, replaced, software).contains("components"));
+}
+void CapabilityStoreTest::handsOffObservedDirectoryPagesWithoutClaimingMissingPages() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    const auto db = fixture.filePath("capabilities.sqlite");
+    const QJsonObject software{{"softwareId", "software-A"}, {"name", "Example"}, {"version", "1"}};
+    auto ctx = context();
+    ctx.insert("softwareFingerprint", CapabilityStore::softwareFingerprint(software));
+    const auto page = [](const QString &name, int number, const QString &cursor, const QString &nextCursor) {
+        return QJsonObject{{"tool", "list_files"}, {"ok", true}, {"code", "OK"},
+            {"request", QJsonObject{{"arguments", QJsonObject{{"relativePath", "envs"}, {"cursor", cursor}}}}},
+            {"data", QJsonObject{{"scope", "software"}, {"relativeDirectory", "envs"}, {"page", number},
+                {"entries", QJsonArray{QJsonObject{{"name", name}, {"type", "DIRECTORY"}}}},
+                {"hasMore", !nextCursor.isEmpty()}, {"nextCursor", nextCursor}, {"truncated", false}}}};
+    };
+    const auto first = page("vision", 1, "", "next-page");
+    const auto second = page("analysis", 2, "next-page", "");
+    const auto repeated = page("unrelated-snapshot", 1, "", "");
+    const auto firstOnly = CapabilityStore::saveAnalysis(db, ctx, analysis(), QJsonObject{{"e1", proof().value("e1")}, {"e2", first}}, flag());
+    QVERIFY2(firstOnly["ok"].toBool(), qPrintable(firstOnly["error"].toString()));
+    auto structure = CapabilityStore::previousExploration(db, firstOnly, software)["observedStructure"].toArray();
+    QVERIFY(structure.first().toObject()["truncated"].toBool());
+    const auto complete = CapabilityStore::saveAnalysis(db, ctx, analysis(),
+        QJsonObject{{"e1", proof().value("e1")}, {"e10", second}, {"e2", first}, {"e11", repeated}}, flag());
+    QVERIFY2(complete["ok"].toBool(), qPrintable(complete["error"].toString()));
+    structure = CapabilityStore::previousExploration(db, complete, software)["observedStructure"].toArray();
+    QCOMPARE(structure.size(), 1);
+    const auto directory = structure.first().toObject();
+    const auto entries = directory["entries"].toArray();
+    QCOMPARE(entries.size(), 2);
+    QCOMPARE(entries[0].toObject()["name"].toString(), QString("vision"));
+    QCOMPARE(entries[1].toObject()["name"].toString(), QString("analysis"));
+    QVERIFY(!directory["truncated"].toBool());
+    QVERIFY(!directory.contains("nextCursor"));
 }
 QTEST_GUILESS_MAIN(CapabilityStoreTest)
 #include "capabilitystore_test.moc"

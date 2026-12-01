@@ -29,6 +29,7 @@ private slots:
     void researchReadsXmlMetadataWithoutDtd();
     void researchScopeUsesConfiguredRootsAndExclusions();
     void researchFindsNestedComponentsByNameAndSuffix();
+    void researchPaginationKeepsSnapshotsWithinQueryAndJob();
     void researchFindRespectsExecutionAndPathBoundaries();
     void researchFindDoesNotFollowDirectoryLinks();
     void researchCheckCollectsBinaryMetadataWithoutRunning();
@@ -235,14 +236,116 @@ void LocalExecutionGatewayTest::researchFindsNestedComponentsByNameAndSuffix() {
     QVERIFY(QDir(fixture.path()).mkpath("envs/batch"));
     for (int i = 0; i < 40; ++i)
         touch(fixture.filePath(QString("envs/batch/component-%1.json").arg(i)), "{}");
-    gateway.dispatch("find-job", "truncated", request("find_files", {
+    gateway.dispatch("find-job", "paged", request("find_files", {
         {"relativePath", "envs/batch"}, {"name", "component"}, {"suffix", "json"}}));
     QTRY_COMPARE_WITH_TIMEOUT(results.count(), 5, 5000);
     const auto limited = results.last()[2].toJsonObject()["data"].toObject();
-    QVERIFY(limited["truncated"].toBool());
+    QVERIFY(!limited["truncated"].toBool());
+    QVERIFY(limited["hasMore"].toBool());
+    QCOMPARE(limited["total"].toInt(), 40);
     QVERIFY(!limited["matches"].toArray().isEmpty());
     QVERIFY(limited["matches"].toArray().size() < 40);
     gateway.end();
+}
+void LocalExecutionGatewayTest::researchPaginationKeepsSnapshotsWithinQueryAndJob() {
+    QTemporaryDir fixture; QVERIFY(fixture.isValid());
+    QVERIFY(QDir(fixture.path()).mkpath("excluded"));
+    QSet<QString> expected;
+    for (int i = 0; i < 73; ++i) {
+        const auto name = QString("component-%1.json").arg(i, 3, 10, QLatin1Char('0'));
+        touch(fixture.filePath(name), "{}");
+        expected.insert(name);
+    }
+    touch(fixture.filePath("component-token.json"));
+    touch(fixture.filePath(".component-hidden.json"));
+    touch(fixture.filePath("excluded/component-private.json"));
+    AgentRuntime runtime; runtime.clearCredentials();
+    runtime.configure("research-paging-test", "test-token");
+    runtime.setAuthorityState("STANDARD", "STANDARD", "USER", "ACTIVE");
+    LocalExecutionGateway gateway(&runtime);
+    QSignalSpy results(&gateway, &LocalExecutionGateway::toolResult);
+    const QJsonObject configuration{{"roots", QJsonArray{fixture.path()}}, {"exclusions", QJsonArray{fixture.filePath("excluded")}}};
+    QString error;
+    QVERIFY2(gateway.begin("paging", {{"name", "Example"}}, fixture.path(), false, &error, true, false, true, configuration), qPrintable(error));
+    QVERIFY(gateway.researchScopes().contains("scan_1"));
+    int serial = 0;
+    QString previousCursor;
+    for (const auto &tool : {QString("list_files"), QString("find_files")}) {
+        const bool listing = tool == "list_files";
+        QJsonObject arguments{{"scope", "software"}, {"relativePath", "."}};
+        if (!listing) {
+            arguments.insert("name", "component");
+            arguments.insert("suffix", "json");
+        }
+        auto call = [&](const QJsonObject &args) {
+            gateway.dispatch("paging", QString::number(++serial), request(tool, args));
+        };
+        const auto before = results.count();
+        call(arguments);
+        QTRY_COMPARE_WITH_TIMEOUT(results.count(), before + 1, 5000);
+        auto payload = results.last()[2].toJsonObject()["data"].toObject();
+        const auto firstCursor = payload["nextCursor"].toString();
+        QVERIFY(payload["hasMore"].toBool());
+        QVERIFY(!firstCursor.isEmpty());
+        auto wrongScope = arguments;
+        wrongScope.insert("scope", "scan_1");
+        wrongScope.insert("cursor", firstCursor);
+        call(wrongScope);
+        QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("RESEARCH_CURSOR_INVALID"));
+        if (!listing) {
+            auto wrongFilter = arguments;
+            wrongFilter.insert("name", "other");
+            wrongFilter.insert("cursor", firstCursor);
+            call(wrongFilter);
+            QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("RESEARCH_CURSOR_INVALID"));
+        }
+        QSet<QString> actual;
+        for (int page = 1; ; ++page) {
+            QVERIFY(page <= 10);
+            QCOMPARE(payload["page"].toInt(), page);
+            QCOMPARE(payload["total"].toInt(), expected.size());
+            QVERIFY(!payload["truncated"].toBool());
+            const auto rows = payload[listing ? "entries" : "matches"].toArray();
+            QCOMPARE(payload["returned"].toInt(), rows.size());
+            QVERIFY(!rows.isEmpty());
+            for (const auto &row : rows) {
+                const auto relative = row.toObject()["relativePath"].toString();
+                QVERIFY(expected.contains(relative));
+                QVERIFY(!actual.contains(relative));
+                actual.insert(relative);
+            }
+            QVERIFY(!QJsonDocument(payload).toJson().contains(fixture.path().toUtf8()));
+            const auto cursor = payload["nextCursor"].toString();
+            if (!payload["hasMore"].toBool()) {
+                QVERIFY(cursor.isEmpty());
+                break;
+            }
+            QVERIFY(!cursor.isEmpty());
+            auto next = arguments;
+            next.insert("cursor", cursor);
+            const auto count = results.count();
+            call(next);
+            QCOMPARE(results.count(), count + 1);
+            QVERIFY(results.last()[2].toJsonObject()["ok"].toBool());
+            payload = results.last()[2].toJsonObject()["data"].toObject();
+        }
+        QCOMPARE(actual, expected);
+        auto replay = arguments;
+        replay.insert("cursor", firstCursor);
+        call(replay);
+        QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("RESEARCH_CURSOR_INVALID"));
+        const auto count = results.count();
+        call(arguments);
+        QTRY_COMPARE_WITH_TIMEOUT(results.count(), count + 1, 5000);
+        previousCursor = results.last()[2].toJsonObject()["data"].toObject()["nextCursor"].toString();
+    }
+    QVERIFY(!previousCursor.isEmpty());
+    gateway.end();
+    QVERIFY2(gateway.begin("new-job", {{"name", "Example"}}, fixture.path(), false, &error, true, false, true, configuration), qPrintable(error));
+    gateway.dispatch("new-job", "next", request("find_files", {
+        {"relativePath", "."}, {"name", "component"}, {"suffix", "json"}, {"cursor", previousCursor}}));
+    QCOMPARE(results.last()[2].toJsonObject()["code"].toString(), QString("RESEARCH_CURSOR_INVALID"));
+    gateway.end(); runtime.clearCredentials();
 }
 void LocalExecutionGatewayTest::researchFindRespectsExecutionAndPathBoundaries() {
     QTemporaryDir fixture; QVERIFY(fixture.isValid());

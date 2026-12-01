@@ -28,7 +28,14 @@ signals:
     void statusChanged(const QJsonObject &status);
 private:
     struct Task { QString jobId, correlationId, evidenceId, tool, taskId; QJsonObject request; };
+    struct ResearchPage {
+        QJsonObject query;
+        QJsonObject snapshot;
+        qsizetype offset = 0;
+        int page = 1;
+    };
     void complete(const Task &task, const QJsonObject &event);
+    void completeResearchPage(const Task &task, ResearchPage state);
     QString resolve(const QString &relative, bool directory, QString *error, const QString &rootOverride = {}) const;
     QString evidenceRoot(const QString &scope) const;
     QString researchRoot(const QString &scope) const;
@@ -47,7 +54,9 @@ private:
     QHash<QString, QString> m_researchRoots;
     QStringList m_researchExclusions;
     QHash<QString, Task> m_tasks;
-    std::shared_ptr<std::atomic_bool> m_findCancel;
+    std::shared_ptr<std::atomic_bool> m_researchCancel;
+    QHash<QString, ResearchPage> m_researchPages;
+    QStringList m_researchPageOrder;
     QSet<QString> m_seenCorrelations;
     QJsonObject m_evidence;
     QJsonObject m_approval;

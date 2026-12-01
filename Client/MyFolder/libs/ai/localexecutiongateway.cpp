@@ -65,38 +65,51 @@ bool localPath(const QString &path) {
     return true;
 #endif
 }
-struct ResearchFind {
+struct ResearchDirectoryQuery {
     QString root, start, scope, name, suffix, kind;
     QStringList exclusions;
     int depth;
+    bool listing;
 };
 
-QJsonObject findUnderScope(const ResearchFind &query, const std::shared_ptr<std::atomic_bool> &cancelled) {
+QJsonObject readResearchDirectory(const ResearchDirectoryQuery &query, const std::shared_ptr<std::atomic_bool> &cancelled) {
     struct Directory { QString path; int depth; };
     constexpr int maxInspected = 5000;
     constexpr int maxMillis = 1500;
-    constexpr qsizetype maxMatches = 24;
-    constexpr qsizetype maxMatchBytes = 2200;
+    constexpr qsizetype maxSnapshotBytes = 512 * 1024;
     QElapsedTimer timer;
     timer.start();
     QQueue<Directory> pending;
     pending.enqueue({query.start, 0});
-    QJsonArray matches;
-    qsizetype matchBytes = 0;
+    QJsonArray rows;
+    qsizetype snapshotBytes = 0;
     int inspected = 0;
-    bool truncated = false;
+    bool abort = false;
+    QString incompleteReason;
     const QDir scopeRoot(query.root);
     const auto stopped = [&] {
-        return cancelled->load(std::memory_order_relaxed) || inspected >= maxInspected || timer.elapsed() >= maxMillis;
+        if (cancelled->load(std::memory_order_relaxed)) incompleteReason = "CANCELLED";
+        else if (inspected >= maxInspected) incompleteReason = "ENTRY_LIMIT";
+        else if (timer.elapsed() >= maxMillis) incompleteReason = "TIME_LIMIT";
+        else return false;
+        return true;
     };
-    while (!pending.isEmpty() && !truncated) {
-        if (stopped()) { truncated = true; break; }
+    while (!pending.isEmpty() && !abort) {
+        if (stopped()) break;
         const auto dir = pending.dequeue();
         // Check again as the directory may have changed since it was queued.
-        if (ScopedScanner::isLinkedPath(dir.path) || !samePath(dir.path, QFileInfo(dir.path).canonicalFilePath())) continue;
+        const QFileInfo directory(dir.path);
+        if (ScopedScanner::isLinkedPath(dir.path) || !samePath(dir.path, directory.canonicalFilePath())) {
+            incompleteReason = "DIRECTORY_CHANGED";
+            continue;
+        }
+        if (!directory.isDir() || !directory.isReadable()) {
+            incompleteReason = "DIRECTORY_UNREADABLE";
+            continue;
+        }
         QDirIterator it(dir.path, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDirIterator::NoIteratorFlags);
         while (it.hasNext()) {
-            if (stopped()) { truncated = true; break; }
+            if (stopped()) { abort = true; break; }
             it.next();
             ++inspected;
             const auto entry = it.fileInfo();
@@ -108,24 +121,37 @@ QJsonObject findUnderScope(const ResearchFind &query, const std::shared_ptr<std:
                 if (within(path, prefix)) { excluded = true; break; }
             if (excluded || ScopedScanner::isLinkedPath(path)) continue;
             const auto relative = scopeRoot.relativeFilePath(path);
-            if (relative.isEmpty() || relative.size() > 512 || relative.contains(':') || relative.contains('\\')) continue;
+            if (relative.isEmpty() || relative.contains(':') || relative.contains('\\')) continue;
+            if (relative.size() > (query.listing ? 1024 : 512)) {
+                incompleteReason = "PATH_LIMIT";
+                continue;
+            }
             if (entry.isDir() && dir.depth < query.depth) pending.enqueue({path, dir.depth + 1});
             if ((query.kind == "FILE" && !entry.isFile()) || (query.kind == "DIRECTORY" && !entry.isDir())
                 || (!query.name.isEmpty() && !entry.fileName().contains(query.name, Qt::CaseInsensitive))
                 || (!query.suffix.isEmpty() && (!entry.isFile() || entry.suffix().compare(query.suffix, Qt::CaseInsensitive) != 0))) continue;
             QJsonObject item{{"relativePath", relative}, {"type", entry.isDir() ? "DIRECTORY" : "FILE"}};
+            if (query.listing) item.insert("name", entry.fileName());
             if (entry.isFile()) item.insert("size", entry.size());
             const auto itemBytes = QJsonDocument(item).toJson(QJsonDocument::Compact).size() + 1;
-            if (matches.size() >= maxMatches || matchBytes + itemBytes > maxMatchBytes) {
-                truncated = true; break;
+            if (snapshotBytes + itemBytes > maxSnapshotBytes) {
+                incompleteReason = "SNAPSHOT_LIMIT";
+                abort = true;
+                break;
             }
-            matches.append(item);
-            matchBytes += itemBytes;
+            rows.append(item);
+            snapshotBytes += itemBytes;
         }
     }
-    return {{"scope", query.scope}, {"relativeDirectory", scopeRoot.relativeFilePath(query.start)},
-            {"depthLimit", query.depth}, {"matchCount", matches.size()}, {"inspectedEntries", inspected},
-            {"matches", matches}, {"truncated", truncated}};
+    QJsonObject snapshot{{"scope", query.scope}, {"relativeDirectory", scopeRoot.relativeFilePath(query.start)},
+                        {"truncated", !incompleteReason.isEmpty()}, {"rows", rows}};
+    if (incompleteReason.isEmpty()) snapshot.insert("total", rows.size());
+    else snapshot.insert("truncationReason", incompleteReason);
+    if (!query.listing) {
+        snapshot.insert("depthLimit", query.depth);
+        snapshot.insert("inspectedEntries", inspected);
+    }
+    return snapshot;
 }
 const QStringList &manifestFields() {
     static const QStringList keys{"name", "id", "version", "build", "buildNumber", "architecture",
@@ -335,6 +361,7 @@ bool LocalExecutionGateway::begin(const QString &jobId, const QJsonObject &softw
 #endif
     }
     m_cancelling = false; m_seenCorrelations.clear(); m_evidence = {}; m_toolCount = 0; m_approval = {};
+    m_researchPages.clear(); m_researchPageOrder.clear();
     emit statusChanged(status()); return true;
 }
 QString LocalExecutionGateway::resolve(const QString &relative, bool directory, QString *error, const QString &rootOverride) const {
@@ -505,26 +532,29 @@ void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correl
         && !(m_softwareResearch && (task.tool == "find_files" || task.tool == "check_files" || task.tool == "read_metadata"))) {
         reject("AUTOMATIC_METADATA_ONLY", tr("自动探索只查看和搜索目录、核对文件及读取清单元数据，不读取正文或执行程序")); return;
     }
-    if (m_softwareResearch && task.tool == "find_files") {
-        const QStringList allowed{"relativePath", "scope", "name", "suffix", "kind", "depth"};
+    if (m_softwareResearch && (task.tool == "find_files" || task.tool == "list_files")) {
+        const bool listing = task.tool == "list_files";
+        const auto allowed = listing ? QStringList{"relativePath", "scope", "cursor"}
+            : QStringList{"relativePath", "scope", "name", "suffix", "kind", "depth", "cursor"};
         for (auto it = arguments.begin(); it != arguments.end(); ++it) {
             if (!allowed.contains(it.key()) || (it.key() != "depth" && !it.value().isString())) {
                 reject("TOOL_REQUEST_INVALID", tr("目录搜索包含未知字段或错误类型")); return;
             }
         }
-        const auto relative = QDir::fromNativeSeparators(arguments.value("relativePath").toString());
+        auto relative = QDir::fromNativeSeparators(arguments.value("relativePath").toString());
+        if (listing && relative.isEmpty()) relative = ".";
         const auto scope = arguments.value("scope").toString("software");
         const auto name = arguments.value("name").toString();
         const auto suffix = arguments.value("suffix").toString();
         const auto kind = arguments.value("kind").toString("ANY");
-        const auto rawDepth = arguments.value("depth").toDouble(arguments.contains("depth") ? -1 : 5);
+        const auto rawDepth = listing ? 0 : arguments.value("depth").toDouble(arguments.contains("depth") ? -1 : 5);
         static const QRegularExpression validSuffix(R"(\A[A-Za-z0-9]{1,16}\z)");
         static const QRegularExpression invalidName(R"([\\/:[:cntrl:]])");
-        if (relative.isEmpty() || (name.isEmpty() && suffix.isEmpty())
+        if (!listing && (relative.isEmpty() || (name.isEmpty() && suffix.isEmpty())
             || (arguments.contains("name") && (name.trimmed().isEmpty() || name.size() > 128 || invalidName.match(name).hasMatch()))
             || (arguments.contains("suffix") && !validSuffix.match(suffix).hasMatch())
             || !QStringList{"ANY", "FILE", "DIRECTORY"}.contains(kind)
-            || rawDepth < 0.0 || rawDepth > 12.0 || rawDepth != int(rawDepth)) {
+            || rawDepth < 0.0 || rawDepth > 12.0 || rawDepth != int(rawDepth))) {
             reject("TOOL_REQUEST_INVALID", tr("请指定相对路径及文件名片段或后缀，搜索深度为 0 到 12")); return;
         }
         const auto root = researchRoot(scope);
@@ -537,23 +567,41 @@ void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correl
         if (start.isEmpty() || !localPath(start)) {
             reject("TOOL_PATH_DENIED", tr("目录不存在、越界或不是允许搜索的本机目录")); return;
         }
-        const ResearchFind query{root, start, scope, name, suffix, kind, m_researchExclusions, int(rawDepth)};
+        if (listing && !m_runtime->configured()) {
+            reject("LOCAL_TOOL_REJECTED", tr("本地执行层未配置，无法查看目录")); return;
+        }
+        const QJsonObject identity{{"tool", task.tool}, {"scope", scope}, {"root", root}, {"start", start},
+            {"name", name}, {"suffix", suffix}, {"kind", kind}, {"depth", int(rawDepth)}};
+        if (arguments.contains("cursor")) {
+            const auto token = arguments.value("cursor").toString();
+            const auto it = m_researchPages.constFind(token);
+            if (token.size() != 36 || it == m_researchPages.constEnd() || it->query != identity) {
+                reject("RESEARCH_CURSOR_INVALID", tr("续查游标失效或不属于本次查询；请沿用相同范围和条件，或不带游标重新查询")); return;
+            }
+            auto next = m_researchPages.take(token);
+            m_researchPageOrder.removeOne(token);
+            task.taskId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            completeResearchPage(task, std::move(next));
+            emit statusChanged(status());
+            return;
+        }
+        const ResearchDirectoryQuery query{root, start, scope, name, suffix, kind, m_researchExclusions, int(rawDepth), listing};
         const auto cancelled = std::make_shared<std::atomic_bool>(false);
-        m_findCancel = cancelled;
+        m_researchCancel = cancelled;
         task.taskId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         m_tasks.insert(task.taskId, task);
         auto *watcher = new QFutureWatcher<QJsonObject>(this);
-        connect(watcher, &QFutureWatcher<QJsonObject>::finished, this, [this, watcher, task, cancelled] {
+        connect(watcher, &QFutureWatcher<QJsonObject>::finished, this, [this, watcher, task, identity, cancelled] {
             watcher->deleteLater();
-            if (m_findCancel != cancelled) return;
-            m_findCancel.reset();
+            if (m_researchCancel != cancelled) return;
+            m_researchCancel.reset();
             m_tasks.remove(task.taskId);
             if (!m_cancelling && m_jobId == task.jobId) {
-                complete(task, {{"state", "SUCCEEDED"}, {"code", "RESEARCH_FILES_FOUND"}, {"data", watcher->result()}});
+                completeResearchPage(task, {identity, watcher->result()});
             }
             emit statusChanged(status());
         });
-        watcher->setFuture(QtConcurrent::run([query, cancelled] { return findUnderScope(query, cancelled); }));
+        watcher->setFuture(QtConcurrent::run([query, cancelled] { return readResearchDirectory(query, cancelled); }));
         emit statusChanged(status());
         return;
     }
@@ -728,7 +776,7 @@ void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correl
         reject("HEALTH_TOOL_DENIED", tr("运行检测仅支持列软件目录和指定诊断程序")); return;
     }
     if (!fileTool && !programTool) { reject("TOOL_UNSUPPORTED", tr("此探索任务不支持该工具")); return; }
-    const QStringList allowed = fileTool ? (m_healthProbe || m_softwareResearch) ? QStringList{"relativePath", "scope"} : QStringList{"relativePath"}
+    const QStringList allowed = fileTool ? m_healthProbe ? QStringList{"relativePath", "scope"} : QStringList{"relativePath"}
         : task.tool == "run_entry" ? QStringList{"arguments"} : QStringList{"relativeExecutable", "arguments"};
     for (auto it = arguments.begin(); it != arguments.end(); ++it) if (!allowed.contains(it.key())) { reject("TOOL_REQUEST_INVALID", tr("工具参数包含未知字段")); return; }
     QString capability, error; QJsonObject payload;
@@ -736,12 +784,6 @@ void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correl
     if (fileTool) {
         const auto scope = arguments.value("scope").toString("software");
         if (m_healthProbe) executionRoot = evidenceRoot(scope);
-        if (m_softwareResearch) {
-            if (arguments.contains("scope") && !arguments.value("scope").isString()) {
-                reject("TOOL_REQUEST_INVALID", tr("目录范围必须是文本")); return;
-            }
-            executionRoot = researchRoot(scope);
-        }
         if (executionRoot.isEmpty()) { reject(scope == "software" ? "NO_SOFTWARE_ROOT" : "HEALTH_SCOPE_UNAVAILABLE", tr("没有可列出的对应目录")); return; }
         if (arguments.contains("relativePath") && !arguments.value("relativePath").isString()) { reject("TOOL_REQUEST_INVALID", tr("相对路径必须是文本")); return; }
         const auto relative = arguments.value("relativePath").toString();
@@ -824,16 +866,56 @@ void LocalExecutionGateway::dispatch(const QString &jobId, const QString &correl
     }
     emit statusChanged(status());
 }
+void LocalExecutionGateway::completeResearchPage(const Task &task, ResearchPage state) {
+    constexpr qsizetype maxPageRows = 32;
+    constexpr qsizetype maxPageBytes = 2200;
+    constexpr qsizetype maxCursors = 8;
+    const bool listing = task.tool == "list_files";
+    const auto rows = state.snapshot.value("rows").toArray();
+    auto payload = state.snapshot;
+    payload.remove("rows");
+    QJsonArray page;
+    qsizetype bytes = 0;
+    for (; state.offset < rows.size() && page.size() < maxPageRows; ++state.offset) {
+        auto item = rows.at(state.offset).toObject();
+        auto itemBytes = QJsonDocument(item).toJson(QJsonDocument::Compact).size() + 1;
+        if (listing && itemBytes > maxPageBytes) {
+            // For very deep paths the name plus the returned directory still
+            // identifies the entry. Keep the row rather than cutting its text.
+            item.remove("relativePath");
+            itemBytes = QJsonDocument(item).toJson(QJsonDocument::Compact).size() + 1;
+        }
+        if (!page.isEmpty() && bytes + itemBytes > maxPageBytes) break;
+        page.append(item);
+        bytes += itemBytes;
+    }
+    payload.insert("page", state.page);
+    payload.insert("returned", page.size());
+    payload.insert(listing ? "count" : "matchCount", page.size());
+    payload.insert(listing ? "entries" : "matches", page);
+    const bool hasMore = state.offset < rows.size();
+    QString nextCursor;
+    if (hasMore) {
+        while (m_researchPageOrder.size() >= maxCursors)
+            m_researchPages.remove(m_researchPageOrder.takeFirst());
+        nextCursor = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        ++state.page;
+        m_researchPages.insert(nextCursor, std::move(state));
+        m_researchPageOrder.append(nextCursor);
+    }
+    payload.insert("hasMore", hasMore);
+    payload.insert("nextCursor", nextCursor);
+    complete(task, {{"state", "SUCCEEDED"}, {"code", listing ? "OK" : "RESEARCH_FILES_FOUND"}, {"data", payload}});
+}
 void LocalExecutionGateway::complete(const Task &task, const QJsonObject &event) {
     auto data = event.value("data").toObject();
-    if (task.tool == "list_files") {
+    if (task.tool == "list_files" && !m_softwareResearch) {
         QJsonArray entries;
         const auto scope = task.request.value("arguments").toObject().value("scope").toString("software");
-        const auto root = m_softwareResearch ? researchRoot(scope) : m_healthProbe ? evidenceRoot(scope) : m_root;
+        const auto root = m_healthProbe ? evidenceRoot(scope) : m_root;
         for (const auto &value : data.value("entries").toArray()) {
             auto entry = value.toObject(); const auto path = entry.value("path").toString();
-            if (root.isEmpty() || entry.value("hidden").toBool() || entry.value("symbolicLink").toBool() || sensitive(path) || !within(path, root)
-                || (m_softwareResearch && (researchPrivate(path) || researchPathExcluded(path)))) continue;
+            if (root.isEmpty() || entry.value("hidden").toBool() || entry.value("symbolicLink").toBool() || sensitive(path) || !within(path, root)) continue;
             entry.remove("path"); entries.append(entry);
         }
         data.insert("entries", entries); data.insert("count", entries.size()); data.remove("path");
@@ -865,10 +947,11 @@ void LocalExecutionGateway::complete(const Task &task, const QJsonObject &event)
 }
 void LocalExecutionGateway::cancel() {
     m_cancelling = true; m_approval = {};
-    if (m_findCancel) {
-        m_findCancel->store(true, std::memory_order_relaxed);
-        m_findCancel.reset();
+    if (m_researchCancel) {
+        m_researchCancel->store(true, std::memory_order_relaxed);
+        m_researchCancel.reset();
     }
+    m_researchPages.clear(); m_researchPageOrder.clear();
     for (const auto &id : m_tasks.keys()) {
         if (m_runtime->ownsLocalTask(id)) m_runtime->cancelTask(id);
         else m_tasks.remove(id); // Identity changes may already have retired the old Runtime tasks.

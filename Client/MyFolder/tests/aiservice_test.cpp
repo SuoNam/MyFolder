@@ -119,14 +119,15 @@ void AiServiceTest::realExplorationUsesRuntimeAndPersistsUnknownCapability() {
                             && data.value("matches").toArray().first().toObject().value("relativePath") == "Example.exe";
                     }
                 }
-                const QString answer = input.value("kind").toString() == "EXPLORE" && evidence.isEmpty()
-                    ? scopes.contains("scan_1")
+                const bool explore = input.value("kind").toString() == "EXPLORE";
+                const QString publicUsage = input.value("webResearchStatus").toString() == "UNAVAILABLE" ? QString()
+                    : QStringLiteral("通用用途：提供编译器接口 [w1]\n通用用法：选择要编译的项目 [w1]\n");
+                const QString answer = explore && evidence.isEmpty() ? scopes.contains("scan_1")
                         ? QStringLiteral("FIND: {\"scope\":\"scan_1\",\"path\":\".\",\"name\":\"Example\",\"suffix\":\"exe\",\"depth\":2}")
                       : scopes.contains("software") ? QStringLiteral("CHECK: [\"Example.exe\",\"Another.exe\"]")
                         : QStringLiteral("LIST: {\"scope\":\"program_files\",\"path\":\"Example\"}")
-                    : input.value("webResearchStatus").toString() == "UNAVAILABLE"
-                        ? QStringLiteral("本机已核对程序文件，尚未验证运行 [e1]。")
-                        : QStringLiteral("软件用途：提供编译器接口 [w1]\n使用方式：选择要编译的项目 [w1]");
+                    : explore ? publicUsage + QStringLiteral("本机发现：Example.exe [e1]\n发现项：ENTRY_POINT | Example.exe [e1]")
+                    : publicUsage.trimmed();
                 send({{"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", answer}}}}}},
                     {"usage", QJsonObject{{"total_tokens", 100}}}});
                 return;
