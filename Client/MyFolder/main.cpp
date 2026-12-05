@@ -1,5 +1,6 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
+#include "filepreviewsession.h"
 #include <QQuickStyle>
 #include <QIcon>
 #include <QApplication>
@@ -139,6 +140,7 @@ int main(int argc, char *argv[])
     QLocalServer instanceServer;
     instanceServer.listen(instanceName);
 
+    qmlRegisterType<FilePreviewSession>("MyTest", 1, 0, "FilePreviewSession");
     QQmlApplicationEngine engine;
     ShellIntegration shellIntegration;
     QJsonArray startupSelectedPaths;

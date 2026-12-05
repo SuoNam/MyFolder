@@ -16,6 +16,27 @@ qt_standard_project_setup(REQUIRES 6.8)
 qt_add_executable(appMyFolder main.cpp)
 target_compile_definitions(appMyFolder PRIVATE MYFOLDER_VERSION="${PROJECT_VERSION}")
 
+add_library(MyFolderFilePreview STATIC filepreviewsession.h filepreviewsession.cpp)
+target_link_libraries(MyFolderFilePreview PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Concurrent)
+include(PdfiumPreview.cmake)
+target_link_libraries(appMyFolder PRIVATE MyFolderFilePreview)
+myfolder_attach_preview_runtime(appMyFolder)
+option(MYFOLDER_PREVIEW_TESTS "Build the desktop file preview regression test" OFF)
+if(MYFOLDER_PREVIEW_TESTS)
+    enable_testing()
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    qt_add_executable(filepreviewsession_test tests/filepreviewsession_test.cpp)
+    target_link_libraries(filepreviewsession_test PRIVATE MyFolderFilePreview Qt6::Test Qt6::Qml Qt6::Quick Qt6::QuickControls2)
+    target_compile_definitions(filepreviewsession_test PRIVATE MYFOLDER_PREVIEW_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    if(MYFOLDER_PDFIUM_BINARY)
+        target_compile_definitions(filepreviewsession_test PRIVATE MYFOLDER_TEST_PDFIUM)
+    endif()
+    myfolder_attach_preview_runtime(filepreviewsession_test)
+    add_test(NAME filepreviewsession_test COMMAND filepreviewsession_test
+        -o "${CMAKE_CURRENT_BINARY_DIR}/preview-results.txt,txt")
+    set_tests_properties(filepreviewsession_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+endif()
+
 if(WIN32)
     target_sources(appMyFolder PRIVATE app.rc)
 endif()
@@ -38,6 +59,7 @@ qt_add_qml_module(appMyFolder
         GroupsPage.qml
         GroupFilesPage.qml
         CloudFilesPage.qml
+        FilePreviewDialog.qml
         ServerFilesPage.qml
         SendToDialog.qml
         ServerUploadDialog.qml
@@ -111,6 +133,11 @@ if(WIN32)
 endif()
 
 include(GNUInstallDirs)
+if(MYFOLDER_PDFIUM_BINARY)
+    install(FILES "${MYFOLDER_PDFIUM_BINARY}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES "${MYFOLDER_PDFIUM_LICENSE}" DESTINATION "${CMAKE_INSTALL_BINDIR}" RENAME PDFium-LICENSE)
+    install(DIRECTORY "${MYFOLDER_PDFIUM_NOTICES}/" DESTINATION "${CMAKE_INSTALL_BINDIR}/PDFium-Licenses")
+endif()
 install(TARGETS appMyFolder
     BUNDLE DESTINATION .
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -161,6 +188,7 @@ if(BUILD_TESTING)
         target_link_libraries(httphandler_test PRIVATE Crypt32)
     endif()
     add_test(NAME httphandler_test COMMAND httphandler_test)
+    target_link_libraries(httphandler_test PRIVATE MyFolderFilePreview)
     qt_add_executable(p2ptransfermanager_test
         tests/p2ptransfermanager_test.cpp
         p2ptransfermanager.h p2ptransfermanager.cpp

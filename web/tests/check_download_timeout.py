@@ -21,7 +21,7 @@ def preview_url(url, dist_dir):
 
     class Handler(SimpleHTTPRequestHandler):
         def do_GET(self):
-            if self.path == '/files':
+            if urlsplit(self.path).path in ('/files', '/groups'):
                 self.path = '/index.html'
             super().do_GET()
 

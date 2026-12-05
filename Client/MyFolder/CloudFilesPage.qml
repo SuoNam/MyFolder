@@ -36,6 +36,7 @@ Item {
     readonly property int selectedCount: selectedPaths.length
 
     function resetAndLoad() {
+        filePreview.close()
         currentPath = ""
         entries = []
         selectedPaths = []
@@ -220,6 +221,11 @@ Item {
         pendingDownloadPath = String(entry.path || "")
         pendingDownloadDirectory = isDirectory(entry)
         downloadDirectoryDialog.open()
+    }
+
+    FilePreviewDialog {
+        id: filePreview
+        onDownloadRequested: file => root.requestDownload(file)
     }
 
     function formatSize(bytes) {
@@ -850,6 +856,14 @@ Item {
                             root.renameEntry = entryRow.modelData
                             renameDialog.present(String(entryRow.modelData.name || ""))
                         }
+                    }
+                    UiButton {
+                        visible: !entryRow.directory && filePreview.supports(String(entryRow.modelData.name || entryRow.path))
+                        text: qsTr("预览")
+                        implicitHeight: 30
+                        pixelSize: 11
+                        enabled: !root.busy
+                        onClicked: filePreview.present(entryRow.modelData, root.normalizedScopeType, root.scopeId)
                     }
                     UiButton {
                         text: qsTr("下载")

@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist'
 import { readFilePreview, type FileEntry, type FileScope } from '@/api'
-import { decodePreviewText, PDF_ASSET_PATH, previewFormat, previewLabels, previewLimit } from '../lib/file-preview'
+import { CONVERTED_PDF_LIMIT, decodePreviewText, PDF_ASSET_PATH, previewFormat, previewLabels, previewLimit } from '../lib/file-preview'
 import Icon from './Icon.vue'
 import PdfContinuous from './PdfContinuous.vue'
 
@@ -43,14 +43,15 @@ onBeforeUnmount(release)
 async function load() {
   try {
     if ((props.item.size ?? 0) > previewLimit[format.kind]) throw new Error('文件超过预览大小限制，请下载后打开。')
-    const bytes = await readFilePreview(props.item.path, props.scope, previewLimit[format.kind], abort.signal)
+    const office = format.kind === 'office'
+    const bytes = await readFilePreview(props.item.path, props.scope, office ? CONVERTED_PDF_LIMIT : previewLimit[format.kind], abort.signal, office)
     if (!active) return
     if (format.kind === 'image') {
       imageUrl.value = URL.createObjectURL(new Blob([bytes], { type: format.mime }))
       return
     }
     if (format.kind === 'text') {
-      content.value = decodePreviewText(bytes)
+      content.value = decodePreviewText(bytes, format.verifyText)
       state.value = 'ready'
       return
     }
@@ -117,13 +118,14 @@ onMounted(() => { dialog.value?.showModal(); void load() })
       <button class="btn btn-sm" type="button" :disabled="downloading" @click="emit('download')"><Icon name="download" />{{ downloading ? '下载中…' : '下载' }}</button>
       <button class="btn btn-quiet preview-close" type="button" aria-label="关闭预览" autofocus @click="close"><Icon name="x" /></button>
     </header>
+    <p v-if="format.kind === 'office' && state === 'ready'" class="preview-layout-note">静态预览，动画、音视频和部分排版可能与原件不同。</p>
     <PdfContinuous v-if="pdf && state === 'ready'" :pdf="pdf" />
     <div v-if="format.kind === 'image' && state === 'ready'" class="preview-toolbar">
       <button class="btn btn-sm" type="button" :disabled="zoom <= 0.5" @click="zoom = Math.max(.5, zoom - .25)">缩小</button>
       <button class="btn btn-sm" type="button" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
       <button class="btn btn-sm" type="button" :disabled="zoom >= 3" @click="zoom = Math.min(3, zoom + .25)">放大</button>
     </div>
-    <div v-if="format.kind !== 'pdf' || state !== 'ready'" class="preview-body">
+    <div v-if="!pdf || state !== 'ready'" class="preview-body">
       <p v-if="downloadError && state === 'ready'" class="preview-state" role="alert">{{ downloadError }}</p>
       <p v-if="state === 'loading'" class="preview-state" role="status">正在读取文件…</p>
       <p v-if="state === 'error'" class="preview-state" role="alert">{{ error }}</p>

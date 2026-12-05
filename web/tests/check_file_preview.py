@@ -7,6 +7,7 @@ from zipfile import ZipFile
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
+from check_download_timeout import preview_url
 from check_responsive import GROUP, STAMP, fixture as default_fixture
 
 
@@ -60,6 +61,7 @@ def sample_word():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--url', default='http://127.0.0.1:4179')
+    parser.add_argument('--dist-dir')
     parser.add_argument('--chrome', default=r'C:\Users\Lenovo\AppData\Local\ms-playwright\chromium-1208\chrome-win64\chrome.exe')
     args = parser.parse_args()
     picture = io.BytesIO()
@@ -68,19 +70,23 @@ def main():
     private = {
         '照片.jpg': picture.getvalue(), '源码.html': html.encode(), '同名.txt': '个人文件'.encode(),
         '旧版.doc': b'legacy', '超限.txt': b'x' * (2 * 1024 ** 2 + 1),
+        'main.c': b'int main(void) {}', 'module.cpp': b'int module() {}', 'module.h': b'#pragma once',
+        'README': '无后缀说明'.encode(), 'binary': b'MZ\x00\x01',
     }
     group = {
         '资料.pdf': sample_pdf(12), '文档.docx': sample_word(), '同名.txt': '群组文件'.encode(),
         '无权限.txt': b'', '失效.pdf': b'not a pdf',
+        '旧版演示.ppt': b'legacy slides', '演示.pptx': b'slides', '服务不可用.pptx': b'slides',
     }
     requests = []
+    conversions = []
     external = []
     page_errors = []
 
     def fixture(route):
         request = route.request
         parsed = urlsplit(request.url)
-        if parsed.path not in ['/file/getfilelist', '/file/downloadfile', '/api/v1/groups']:
+        if parsed.path not in ['/file/getfilelist', '/file/downloadfile', '/file/previewpdf', '/api/v1/groups']:
             default_fixture(route)
             return
         headers = request.all_headers()
@@ -102,6 +108,14 @@ def main():
             ]})
             return
         name = parse_qs(parsed.query)['filePathS'][0]
+        if parsed.path == '/file/previewpdf':
+            assert name in source
+            conversions.append((scope, name))
+            if name == '服务不可用.pptx':
+                route.fulfill(status=503, json={'code': 'OFFICE_PREVIEW_UNAVAILABLE'})
+                return
+            route.fulfill(body=sample_pdf(2), content_type='application/pdf')
+            return
         requests.append((scope, name))
         if name == '无权限.txt':
             route.fulfill(status=403, json={'code': 'FORBIDDEN'})
@@ -109,7 +123,7 @@ def main():
         route.fulfill(body=source[name], content_type='application/octet-stream',
                       headers={'Content-Disposition': 'attachment'})
 
-    with sync_playwright() as pw:
+    with preview_url(args.url, args.dist_dir) as url, sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=args.chrome)
         for width, height in [(1280, 900), (390, 500)]:
             context = browser.new_context(viewport={'width': width, 'height': height}, accept_downloads=True,
@@ -123,7 +137,7 @@ def main():
             page.on('pageerror', lambda error: page_errors.append(str(error)))
             downloads = []
             page.on('download', lambda download: downloads.append(download))
-            page.goto(args.url + '/files')
+            page.goto(url + '/files')
 
             def preview(name, action=False):
                 page.get_by_role('button', name=('预览 ' if action else '') + name, exact=True).click()
@@ -152,13 +166,24 @@ def main():
             dialog = preview('超限.txt')
             expect(dialog.get_by_role('alert')).to_have_text('文件超过预览大小限制，请下载后打开。')
             close(dialog)
-            expect(page.get_by_role('button', name='预览 旧版.doc', exact=True)).to_have_count(0)
+            for name, text in [('main.c', 'int main(void) {}'), ('module.cpp', 'int module() {}'),
+                               ('module.h', '#pragma once'), ('README', '无后缀说明')]:
+                dialog = preview(name)
+                expect(dialog.locator('pre')).to_have_text(text)
+                close(dialog)
+            dialog = preview('binary')
+            expect(dialog.get_by_role('alert')).to_have_text('文件不是可识别的纯文本。')
+            close(dialog)
+            dialog = preview('旧版.doc')
+            expect(dialog.locator('[data-page="1"] canvas')).to_be_visible(timeout=15000)
             assert not downloads
             with page.expect_download() as download:
-                page.get_by_role('button', name='旧版.doc', exact=True).click()
+                dialog.get_by_role('button', name='下载', exact=True).click()
             assert download.value.suggested_filename == '旧版.doc'
+            assert download.value.path().read_bytes() == private['旧版.doc']
+            close(dialog)
 
-            page.goto(args.url + '/groups')
+            page.goto(url + '/groups')
             page.get_by_role('button', name='打开文件区').click()
             dialog = preview('同名.txt', True)
             expect(dialog.locator('pre')).to_have_text('群组文件')
@@ -170,6 +195,15 @@ def main():
             expect(dialog.get_by_text('Word 正文预览', exact=True)).to_be_visible()
             expect(dialog.locator('td')).to_have_text('表格预览')
             expect(dialog.locator('article a')).to_have_count(0)
+            close(dialog)
+            for name in ['旧版演示.ppt', '演示.pptx']:
+                dialog = preview(name)
+                expect(dialog.locator('[data-page="1"] canvas')).to_be_visible(timeout=15000)
+                dialog.get_by_role('button', name='下一页').click()
+                expect(dialog.locator('[data-page="2"] canvas')).to_be_visible(timeout=15000)
+                close(dialog)
+            dialog = preview('服务不可用.pptx')
+            expect(dialog.get_by_role('alert')).to_have_text('Office 预览服务暂不可用，请稍后重试或下载原文件。')
             close(dialog)
             dialog = preview('资料.pdf')
             expect(dialog.get_by_role('button', name='下一页')).to_be_enabled(timeout=15000)
@@ -205,8 +239,9 @@ def main():
             context.close()
         assert not page_errors and not external, (page_errors, external)
         assert ('PRIVATE', '同名.txt') in requests and ('GROUP', '同名.txt') in requests
+        assert ('PRIVATE', '旧版.doc') in conversions and ('GROUP', '旧版演示.ppt') in conversions
         browser.close()
-    print('Cloud preview passed on desktop/mobile: scopes, permissions, JPG, text, DOCX, PDF, bounds, download')
+    print('Cloud preview passed on desktop/mobile: scopes, C/C++, extensionless text, binary rejection, DOC/DOCX/PPT/PPTX and PDF')
 
 
 if __name__ == '__main__':

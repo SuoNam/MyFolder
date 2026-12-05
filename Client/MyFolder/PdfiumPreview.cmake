@@ -1,0 +1,50 @@
+# Pinned, non-V8 PDFium runtime. Disable only for unsupported architectures or
+# builds that intentionally omit PDF and Office rendering.
+option(MYFOLDER_PDF_PREVIEW "Bundle PDFium for desktop PDF and Office preview" ON)
+if(MYFOLDER_PDF_PREVIEW)
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _preview_arch)
+    if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND _preview_arch MATCHES "^(amd64|x86_64|x64)$")
+        set(_preview_asset win-x64)
+        set(_preview_hash 7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f)
+        set(_preview_library bin/pdfium.dll)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _preview_arch MATCHES "^(amd64|x86_64|x64)$")
+        set(_preview_asset linux-x64)
+        set(_preview_hash 36c4e0662cd8189e43a67632dc39ed895ff80d68d51213058f17cc2d186845d3)
+        set(_preview_library lib/libpdfium.so)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _preview_arch MATCHES "^(aarch64|arm64)$")
+        set(_preview_asset linux-arm64)
+        set(_preview_hash b1277515589da87eff56325f56cbd2cf1c7e5a0cf9ab5ef82af46f3690d36792)
+        set(_preview_library lib/libpdfium.so)
+    else()
+        message(STATUS "PDF/Office preview is not bundled on this architecture")
+    endif()
+    if(_preview_asset)
+        include(FetchContent)
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif()
+        FetchContent_Declare(myfolder_pdfium
+            URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-${_preview_asset}.tgz"
+            URL_HASH "SHA256=${_preview_hash}")
+        FetchContent_GetProperties(myfolder_pdfium)
+        if(NOT myfolder_pdfium_POPULATED)
+            FetchContent_Populate(myfolder_pdfium)
+        endif()
+        set(MYFOLDER_PDFIUM_BINARY "${myfolder_pdfium_SOURCE_DIR}/${_preview_library}")
+        set(MYFOLDER_PDFIUM_LICENSE "${myfolder_pdfium_SOURCE_DIR}/LICENSE")
+        set(MYFOLDER_PDFIUM_NOTICES "${myfolder_pdfium_SOURCE_DIR}/licenses")
+        get_filename_component(_preview_filename "${_preview_library}" NAME)
+        target_include_directories(MyFolderFilePreview PRIVATE "${myfolder_pdfium_SOURCE_DIR}/include")
+        target_compile_definitions(MyFolderFilePreview PRIVATE MYFOLDER_PDFIUM MYFOLDER_PDFIUM_BINARY="${_preview_filename}")
+    endif()
+endif()
+
+function(myfolder_attach_preview_runtime target)
+    if(MYFOLDER_PDFIUM_BINARY)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MYFOLDER_PDFIUM_BINARY}" "$<TARGET_FILE_DIR:${target}>"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MYFOLDER_PDFIUM_LICENSE}" "$<TARGET_FILE_DIR:${target}>/PDFium-LICENSE"
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${MYFOLDER_PDFIUM_NOTICES}" "$<TARGET_FILE_DIR:${target}>/PDFium-Licenses"
+            VERBATIM)
+    endif()
+endfunction()

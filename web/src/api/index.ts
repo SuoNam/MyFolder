@@ -527,8 +527,8 @@ export async function downloadFile(
 }
 
 /** Read only a bounded preview through the same authenticated download route. */
-export async function readFilePreview(filePath: string, scope: FileScope, limit: number, signal: AbortSignal) {
-  const res = await http.get<ReadableStream<Uint8Array>>('/file/downloadfile', {
+export async function readFilePreview(filePath: string, scope: FileScope, limit: number, signal: AbortSignal, convertOffice = false) {
+  const res = await http.get<ReadableStream<Uint8Array>>(convertOffice ? '/file/previewpdf' : '/file/downloadfile', {
     params: { filePathS: filePath },
     headers: fileScopeHeaders(scope),
     adapter: 'fetch',
@@ -539,13 +539,22 @@ export async function readFilePreview(filePath: string, scope: FileScope, limit:
     if (axios.isAxiosError(err)) {
       const body = err.response?.data
       if (body instanceof ReadableStream) void body.cancel().catch(() => {})
+      if (err.response?.status === 401) throw new Error('请登录后预览此文件。')
       if (err.response?.status === 403) throw new Error('没有权限预览此文件。')
       if (err.response?.status === 404) throw new Error('文件不存在或已被移动。')
+      if (convertOffice && err.response?.status === 503) throw new Error('Office 预览服务暂不可用，请稍后重试或下载原文件。')
+      if (convertOffice && err.response?.status === 413) throw new Error('文件超过 Office 预览大小限制，请下载后打开。')
+      if (convertOffice && err.response?.status === 422) throw new Error('无法转换此 Office 文件，请下载后打开。')
+      if (convertOffice && err.response?.status === 504) throw new Error('Office 预览转换超时，请下载后打开。')
     }
     throw toApiError(err)
   })
   const tooLarge = () => new Error('文件超过预览大小限制，请下载后打开。')
   if (!res.data) throw new Error('无法读取文件内容。')
+  if (convertOffice && !/^application\/pdf\b/i.test(String(res.headers['content-type'] ?? ''))) {
+    void res.data.cancel().catch(() => {})
+    throw new Error('Office 预览服务未返回 PDF，请下载原文件。')
+  }
   if (Number(res.headers['content-length']) > limit) {
     void res.data.cancel().catch(() => {})
     throw tooLarge()
