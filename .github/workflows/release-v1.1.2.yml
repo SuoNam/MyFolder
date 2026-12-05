@@ -111,6 +111,17 @@ jobs:
           Copy-Item -Recurse build-desktop/Release/PDFium-Licenses $stage
           windeployqt --release --no-translations --qmldir Client/MyFolder "$stage/appMyFolder.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $redist = "$stage/vc_redist.x64.exe"
+          if (-not (Test-Path $redist)) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -property installationPath
+            if ($LASTEXITCODE -or -not $vs) { throw 'Visual Studio installation was not found' }
+            $bundled = Get-ChildItem "$vs/VC/Redist/MSVC" -Recurse -Filter vc_redist.x64.exe -File | Select-Object -First 1
+            if (-not $bundled) { throw 'Microsoft x64 Visual C++ Redistributable is missing' }
+            Copy-Item $bundled.FullName $redist
+          }
+          if ((Get-AuthenticodeSignature $redist).Status -ne 'Valid') { throw 'Microsoft runtime signature could not be verified' }
+          Copy-Item 'Client/MyFolder/packaging/windows/PORTABLE-README.txt' "$stage/README.txt"
           if (-not (Test-Path "$stage/platforms/qwindows.dll")) { throw 'Qt Windows platform plugin missing' }
           if ((Get-Item "$stage/appMyFolder.exe").VersionInfo.ProductVersion -ne "$env:VERSION.0") { throw 'Windows version mismatch' }
           & $iscc "/DSourceDir=$stage" "/DOutputDir=$release" "/DAppVersion=$env:VERSION" 'Client/MyFolder/packaging/windows/MyFolder.iss'

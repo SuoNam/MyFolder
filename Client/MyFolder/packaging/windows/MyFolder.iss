@@ -53,6 +53,9 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\MyFolder.Desktop"; ValueType: stri
 Root: HKCU; Subkey: "Software\Classes\*\shell\MyFolder.Desktop"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
 
 [Run]
+#if FileExists(SourceDir + "\vc_redist.x64.exe")
+Filename: "{app}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "正在安装 Microsoft Visual C++ 运行库…"; Flags: waituntilterminated
+#endif
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyFolder LAN Receiver"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MyFolder LAN Receiver"" dir=in action=allow program=""{app}\appMyFolder.exe"" enable=yes profile=private,public protocol=TCP localport=45897 remoteip=LocalSubnet"; Flags: runhidden waituntilterminated
 Filename: "{app}\appMyFolder.exe"; WorkingDir: "{app}"; Description: "启动 MyFolder"; Flags: nowait postinstall skipifsilent runasoriginaluser
