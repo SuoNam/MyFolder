@@ -515,6 +515,7 @@ export async function downloadFile(
   const res = await http.get<Blob>('/file/downloadfile', {
     params: { filePathS: filePath },
     headers: scope ? fileScopeHeaders(scope) : undefined,
+    timeout: 0, // An active large download can take longer than an ordinary API call.
     responseType: 'blob',
     onDownloadProgress: (e) => onProgress?.(e.loaded, e.total ?? 0),
   })
@@ -592,6 +593,7 @@ export async function downloadDirectory(
 ): Promise<{ blob: Blob; filename: string }> {
   const res = await http.get<Blob>('/directory/downloaddirectory', {
     params: { directoryPathS: directoryPath },
+    timeout: 0,
     responseType: 'blob',
     onDownloadProgress: (e) => onProgress?.(e.loaded, e.total ?? 0),
   })
