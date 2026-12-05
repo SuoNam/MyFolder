@@ -1,6 +1,6 @@
 {
   "name": "myfolder-client",
-  "version-string": "1.1.1",
+  "version-string": "1.1.2",
   "dependencies": [
     "libdatachannel"
   ]

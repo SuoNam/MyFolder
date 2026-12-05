@@ -76,7 +76,7 @@ def main():
     group = {
         '资料.pdf': sample_pdf(12), '文档.docx': sample_word(), '同名.txt': '群组文件'.encode(),
         '无权限.txt': b'', '失效.pdf': b'not a pdf',
-        '旧版演示.ppt': b'legacy slides', '演示.pptx': b'slides', '服务不可用.pptx': b'slides',
+        '旧版演示.ppt': b'legacy slides', '演示.pptx': b'slides', '服务不可用.docx': sample_word(),
     }
     requests = []
     conversions = []
@@ -111,7 +111,7 @@ def main():
         if parsed.path == '/file/previewpdf':
             assert name in source
             conversions.append((scope, name))
-            if name == '服务不可用.pptx':
+            if name == '服务不可用.docx':
                 route.fulfill(status=503, json={'code': 'OFFICE_PREVIEW_UNAVAILABLE'})
                 return
             route.fulfill(body=sample_pdf(2), content_type='application/pdf')
@@ -192,9 +192,14 @@ def main():
             assert download.value.path().read_bytes() == group['同名.txt']
             close(dialog)
             dialog = preview('文档.docx')
-            expect(dialog.get_by_text('Word 正文预览', exact=True)).to_be_visible()
-            expect(dialog.locator('td')).to_have_text('表格预览')
-            expect(dialog.locator('article a')).to_have_count(0)
+            expect(dialog.locator('[data-page="1"] canvas')).to_be_visible(timeout=15000)
+            assert ('GROUP', '文档.docx') in conversions
+            assert ('GROUP', '文档.docx') not in requests, 'Preview should not fetch the original DOCX'
+            with page.expect_download() as download:
+                dialog.get_by_role('button', name='下载', exact=True).click()
+            assert download.value.path().read_bytes() == group['文档.docx']
+            # Keep the next viewport's assertion about preview-vs-download independent.
+            requests.remove(('GROUP', '文档.docx'))
             close(dialog)
             for name in ['旧版演示.ppt', '演示.pptx']:
                 dialog = preview(name)
@@ -202,7 +207,7 @@ def main():
                 dialog.get_by_role('button', name='下一页').click()
                 expect(dialog.locator('[data-page="2"] canvas')).to_be_visible(timeout=15000)
                 close(dialog)
-            dialog = preview('服务不可用.pptx')
+            dialog = preview('服务不可用.docx')
             expect(dialog.get_by_role('alert')).to_have_text('Office 预览服务暂不可用，请稍后重试或下载原文件。')
             close(dialog)
             dialog = preview('资料.pdf')
@@ -235,7 +240,7 @@ def main():
             dialog = preview('失效.pdf')
             expect(dialog.get_by_role('alert')).to_be_visible()
             close(dialog)
-            assert len(downloads) == 2, 'Preview initiated an unintended download'
+            assert len(downloads) == 3, 'Preview initiated an unintended download'
             context.close()
         assert not page_errors and not external, (page_errors, external)
         assert ('PRIVATE', '同名.txt') in requests and ('GROUP', '同名.txt') in requests

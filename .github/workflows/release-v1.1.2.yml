@@ -1,0 +1,155 @@
+name: Publish MyFolder v1.1.2
+on:
+  push:
+    branches: [release-v1.1.2]
+    paths:
+      - .github/workflows/release-v1.1.2.yml
+      - Client/MyFolder/packaging/**
+concurrency:
+  group: myfolder-release-v1.1.2
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  VERSION: '1.1.2'
+  QT_VERSION: '6.9.1'
+  VCPKG_REV: fb87e2bb3fe69e16c224989acb5a61349166c782
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 Client/MyFolder/packaging/check-release-version.py "$VERSION"
+      - uses: jurplel/install-qt-action@a9c63c7c123f3069cff414e7e482d95dfa9d8125 # v4.4.1
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: linux
+          arch: linux_gcc_64
+          modules: qtwebsockets qtimageformats
+          cache: true
+      - name: Install Linux build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build desktop-file-utils libgl-dev libssl-dev pkg-config libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-randr0 libxcb-xkb1 libxcb-util1
+      - name: Build Linux client
+        shell: bash
+        run: |
+          set -euo pipefail
+          vcpkg="$RUNNER_TEMP/myfolder-vcpkg"
+          git init "$vcpkg"
+          git -C "$vcpkg" fetch --depth=1 https://github.com/microsoft/vcpkg.git "$VCPKG_REV"
+          git -C "$vcpkg" checkout --detach FETCH_HEAD
+          "$vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          "$vcpkg/vcpkg" install libdatachannel:x64-linux
+          qt="$(cd "$(dirname "$(command -v qmake)")/.." && pwd)"
+          cmake -S Client/MyFolder -B build-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$qt" -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-linux -DBUILD_TESTING=OFF -DMYFOLDER_PREVIEW_TESTS=ON
+          cmake --build build-desktop --target appMyFolder filepreviewsession_test --parallel 4
+          ctest --test-dir build-desktop -R '^filepreviewsession_test$' --output-on-failure || { cat build-desktop/preview-results.txt; exit 1; }
+          bash Client/MyFolder/packaging/linux/stage-release.sh "$PWD/Client/MyFolder" "$PWD/build-desktop" "$qt" "$PWD/release" "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-amd64
+          path: release/*.deb
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python Client/MyFolder/packaging/check-release-version.py $env:VERSION
+      - uses: jurplel/install-qt-action@a9c63c7c123f3069cff414e7e482d95dfa9d8125 # v4.4.1
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          arch: win64_msvc2022_64
+          modules: qtwebsockets qtimageformats
+          cache: true
+      - name: Build Windows client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkg = Join-Path $env:RUNNER_TEMP 'myfolder-vcpkg'
+          git init $vcpkg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $vcpkg fetch --depth=1 https://github.com/microsoft/vcpkg.git $env:VCPKG_REV
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $vcpkg checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$vcpkg/vcpkg.exe" install libdatachannel:x64-windows-static-md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $qt = Split-Path (Split-Path (Get-Command qmake).Source)
+          cmake -S Client/MyFolder -B build-desktop -G 'Visual Studio 17 2022' -A x64 `
+            "-DCMAKE_PREFIX_PATH=$qt" "-DCMAKE_TOOLCHAIN_FILE=$vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DBUILD_TESTING=OFF -DMYFOLDER_PREVIEW_TESTS=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-desktop --config Release --target appMyFolder MyFolderShellExtension filepreviewsession_test --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build-desktop -C Release -R '^filepreviewsession_test$' --output-on-failure
+          if ($LASTEXITCODE) { Get-Content build-desktop/preview-results.txt; exit 1 }
+      - name: Create Windows installer and portable archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $stage = Join-Path $env:RUNNER_TEMP 'myfolder-release'
+          New-Item -ItemType Directory $stage | Out-Null
+          $release = (New-Item -ItemType Directory 'release').FullName
+          Copy-Item build-desktop/Release/appMyFolder.exe,build-desktop/Release/MyFolderShellExtension.dll,build-desktop/Release/pdfium.dll,build-desktop/Release/PDFium-LICENSE $stage
+          Copy-Item -Recurse build-desktop/Release/PDFium-Licenses $stage
+          windeployqt --release --no-translations --qmldir Client/MyFolder "$stage/appMyFolder.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$stage/platforms/qwindows.dll")) { throw 'Qt Windows platform plugin missing' }
+          if ((Get-Item "$stage/appMyFolder.exe").VersionInfo.ProductVersion -ne "$env:VERSION.0") { throw 'Windows version mismatch' }
+          & $iscc "/DSourceDir=$stage" "/DOutputDir=$release" "/DAppVersion=$env:VERSION" 'Client/MyFolder/packaging/windows/MyFolder.iss'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Compress-Archive -Path "$stage/*" -DestinationPath "$release/MyFolder-v$env:VERSION-Windows-x64-Portable.zip"
+          if (-not (Test-Path "$release/MyFolder-v$env:VERSION-Windows-x64-Setup.exe")) { throw 'Installer missing' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-amd64
+          path: |
+            release/*.exe
+            release/*.zip
+          if-no-files-found: error
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish the verified Windows and Linux assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          setup="MyFolder-v$VERSION-Windows-x64-Setup.exe"
+          portable="MyFolder-v$VERSION-Windows-x64-Portable.zip"
+          deb="myfolder-client_${VERSION}_amd64.deb"
+          (cd release && sha256sum "$setup" "$portable" "$deb" > SHA256SUMS)
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "MyFolder $tag" --notes-file RELEASE_NOTES_v1.1.2.md \
+            "release/$setup" "release/$portable" "release/$deb" release/SHA256SUMS
+          test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')" = 4
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

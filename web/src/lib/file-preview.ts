@@ -1,4 +1,4 @@
-export type PreviewKind = 'image' | 'pdf' | 'word' | 'office' | 'text'
+export type PreviewKind = 'image' | 'pdf' | 'office' | 'text'
 export const PDF_ASSET_PATH = 'preview-pdf/v6.5.438/'
 export const CONVERTED_PDF_LIMIT = 32 * 1024 ** 2
 
@@ -13,14 +13,14 @@ const formats: Record<string, PreviewFormat> = {
   avif: { kind: 'image', mime: 'image/avif' },
   ico: { kind: 'image', mime: 'image/x-icon' },
   pdf: { kind: 'pdf' },
-  docx: { kind: 'word' },
+  docx: { kind: 'office' },
   doc: { kind: 'office' },
   ppt: { kind: 'office' },
   pptx: { kind: 'office' },
 }
 const textExtensions = new Set(['txt', 'md', 'markdown', 'log', 'csv', 'tsv', 'json', 'xml', 'yaml', 'yml', 'ini', 'conf', 'toml', 'html', 'htm', 'css', 'js', 'ts', 'py', 'sql', 'sh', 'svg', 'c', 'cpp', 'h'])
-export const previewLabels: Record<PreviewKind, string> = { image: '图片预览', pdf: 'PDF 预览', word: 'Word 预览', office: 'Office 文档预览', text: '文本预览' }
-export const previewLimit: Record<PreviewKind, number> = { text: 2 * 1024 ** 2, image: 32 * 1024 ** 2, word: 16 * 1024 ** 2, office: 16 * 1024 ** 2, pdf: 64 * 1024 ** 2 }
+export const previewLabels: Record<PreviewKind, string> = { image: '图片预览', pdf: 'PDF 预览', office: 'Office 文档预览', text: '文本预览' }
+export const previewLimit: Record<PreviewKind, number> = { text: 2 * 1024 ** 2, image: 32 * 1024 ** 2, office: 16 * 1024 ** 2, pdf: 64 * 1024 ** 2 }
 
 export function previewFormat(name: string): PreviewFormat | undefined {
   const dot = name.lastIndexOf('.')
