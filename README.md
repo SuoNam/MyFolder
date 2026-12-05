@@ -2,8 +2,7 @@
 
 **MyFolder 是面向个人多设备环境的文件管理与设备间文件流转平台。** 通过桌面客户端、Web 控制台和中心服务，用户可以管理自己的设备与文件，并在 LAN、P2P 和服务器中转通道之间自动选择合适的传输路径。
 
-> 最新稳定版：**v1.1.2**（Server / Web，已上线）。
-> Windows / Linux 桌面安装包独立发布，目前公开下载仍是 [v1.1.1](https://github.com/SuoNam/MyFolder/releases/tag/v1.1.1)。
+> 最新稳定版：[**v1.1.2**](https://github.com/SuoNam/MyFolder/releases/tag/v1.1.2)（Server、Web、Windows 和 Linux 客户端版本一致）。
 > 官方网站：<https://myfolder.com.cn>
 
 ## 在线服务
@@ -26,7 +25,14 @@
 
 ## v1.1.2 稳定版功能概览
 
-在 v1.1.1 功能的基础上，Server / Web v1.1.2 新增桌面更新清单 API、更新状态展示及移动端布局。详见 [v1.1.2 Web 更新说明](docs/WEB_v1.1.2_MOBILE.md)。
+v1.1.2 新增桌面自动更新、客户端文件预览和移动端 Web 布局。Web 的 Word 和 PowerPoint 使用统一的 PDF 预览，文件下载不再受 30 秒总时限限制。详见 [v1.1.2 发布说明与安装包](https://github.com/SuoNam/MyFolder/releases/tag/v1.1.2)。
+
+| 系统 | 稳定版下载 |
+|---|---|
+| Windows x64 | [安装程序](https://github.com/SuoNam/MyFolder/releases/download/v1.1.2/MyFolder-v1.1.2-Windows-x64-Setup.exe) · [便携版](https://github.com/SuoNam/MyFolder/releases/download/v1.1.2/MyFolder-v1.1.2-Windows-x64-Portable.zip) |
+| Debian / Ubuntu amd64 | [DEB 安装包](https://github.com/SuoNam/MyFolder/releases/download/v1.1.2/myfolder-client_1.1.2_amd64.deb) |
+
+可用 [SHA256SUMS](https://github.com/SuoNam/MyFolder/releases/download/v1.1.2/SHA256SUMS) 校验下载文件。Windows 11 如未配置现代右键扩展，请从「显示更多选项」打开 MyFolder 菜单。
 
 ### 多设备与文件传输
 
@@ -75,7 +81,8 @@ v1.1.1 对账号体系进行了完整升级，包含：
 
 | 分支 | 内容 |
 |---|---|
-| [`main`](https://github.com/SuoNam/MyFolder/tree/main) | MyFolder Server v1.1.2 源码、官网源码和 Web v1.1.2 部署产物 |
+| [`main`](https://github.com/SuoNam/MyFolder/tree/main) | 项目文档、官网源码及历史 Server / Web 快照 |
+| [`release-v1.1.2`](https://github.com/SuoNam/MyFolder/tree/release-v1.1.2) | v1.1.2 稳定版 Server、Web、桌面客户端源码及发布流程 |
 | [`web`](https://github.com/SuoNam/MyFolder/tree/web) | Vue 3 Web 控制台源码 |
 | [`client`](https://github.com/SuoNam/MyFolder/tree/client) | Qt 6 / QML 桌面客户端源码与 Windows 打包配置 |
 | [`dev`](https://github.com/SuoNam/MyFolder/tree/dev) | 历史开发内容；不保证与当前发布版同步 |
@@ -101,7 +108,7 @@ v1.1.1 对账号体系进行了完整升级，包含：
     └── RELEASE_NOTES_v1.1.1.md
 ```
 
-Web 目录是与 v1.1.2 官方部署对应的静态构建结果，不包含 `node_modules` 或前端开发缓存。
+这里的 `web/` 是历史静态快照；当前官网 Web 控制台从对应的稳定发布分支构建。以后发布稳定版时，先校验 Server、Web 和两套客户端的版本号一致，验证 Windows / Linux 安装包及校验值齐全，再切换正式部署、下载链接和自动更新清单。
 
 ## 技术栈
 

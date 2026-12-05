@@ -261,9 +261,9 @@
             <article class="download-card download-primary reveal reveal-delay-1 interactive-card" style="--card-index: 0" @pointermove="tiltCard" @pointerleave="resetCardTilt">
               <span class="download-platform"><AppIcon name="monitor" /> WINDOWS CLIENT</span>
               <h3>桌面客户端</h3>
-              <p>Qt 6 桌面应用，支持右键菜单、Shell Extension、LAN / P2P / Relay 传输与桌面 OAuth 回调。</p>
+              <p>Qt 6 桌面应用，支持文件预览、右键菜单、LAN / P2P / Relay 传输与桌面 OAuth 回调。</p>
               <div class="download-card-meta"><span>{{ desktopDownloadVersion }}</span><span>Windows 10 / 11</span></div>
-              <a class="button button-dark" :href="desktopReleaseUrl" target="_blank" rel="noreferrer">下载 Windows 版本 <AppIcon name="download" /></a>
+              <a class="button button-dark" :href="windowsDownloadUrl" target="_blank" rel="noreferrer">下载 Windows 版本 <AppIcon name="download" /></a>
             </article>
 
             <article class="download-card download-linux reveal reveal-delay-2 interactive-card" style="--card-index: 1" @pointermove="tiltCard" @pointerleave="resetCardTilt">
@@ -271,7 +271,7 @@
               <h3>Linux 客户端</h3>
               <p>原生 DEB 安装包，支持 Ubuntu / Debian、LAN / P2P / Relay 传输、SHA-256 校验与断点恢复。</p>
               <div class="download-card-meta"><span>{{ desktopDownloadVersion }}</span><span>Debian / Ubuntu · amd64</span></div>
-              <a class="button button-outline-dark" :href="desktopReleaseUrl" target="_blank" rel="noreferrer">下载 Linux DEB <AppIcon name="download" /></a>
+              <a class="button button-outline-dark" :href="linuxDownloadUrl" target="_blank" rel="noreferrer">下载 Linux DEB <AppIcon name="download" /></a>
             </article>
 
             <article class="download-card download-web reveal reveal-delay-3 interactive-card" style="--card-index: 2" @pointermove="tiltCard" @pointerleave="resetCardTilt">
@@ -365,8 +365,10 @@ const activeRouteIndex = ref(0)
 const activePageIndex = ref(0)
 const transferProgress = ref(18)
 const currentYear = new Date().getFullYear()
-const desktopDownloadVersion = 'v1.1.1'
-const desktopReleaseUrl = `https://github.com/SuoNam/MyFolder/releases/tag/${desktopDownloadVersion}`
+const desktopDownloadVersion = 'v1.1.2'
+const desktopDownloadRoot = `https://github.com/SuoNam/MyFolder/releases/download/${desktopDownloadVersion}`
+const windowsDownloadUrl = `${desktopDownloadRoot}/MyFolder-${desktopDownloadVersion}-Windows-x64-Setup.exe`
+const linuxDownloadUrl = `${desktopDownloadRoot}/myfolder-client_${desktopDownloadVersion.slice(1)}_amd64.deb`
 const localRelease = 'https://github.com/SuoNam/MyFolder-Local/releases/download/v1.5.0-1'
 const localPlatforms = [
   { name: 'Ubuntu 22.04', suite: 'ubuntu22.04' },
