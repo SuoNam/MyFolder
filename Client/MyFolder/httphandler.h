@@ -82,6 +82,8 @@ public:
     Q_INVOKABLE void get(QString url);
     Q_INVOKABLE void post(const QString& url,const QJsonObject& data,RequestType route);
     Q_INVOKABLE void download(const QString &baseUrl, const QString &serverFilePath, const QString &saveDirectory, const QString &token);
+    Q_INVOKABLE void previewScoped(QObject *preview, const QString &serverFilePath, const QString &name,
+                                  qint64 bytes, const QString &scopeType, const QString &scopeId);
     Q_INVOKABLE void downloadScoped(const QString &serverFilePath, const QString &saveDirectory,
                                     const QString &scopeType = "PRIVATE", const QString &scopeId = QString());
     Q_INVOKABLE void downloadScopedDirectory(const QString &serverDirectoryPath, const QString &saveDirectory,

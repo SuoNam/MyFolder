@@ -1,4 +1,5 @@
 #include "httphandler.h"
+#include "filepreviewsession.h"
 #include "serverconfig.h"
 #include <QCryptographicHash>
 #include <QDesktopServices>
@@ -561,6 +562,29 @@ void HttpHandler::deleteScopedPaths(const QVariantList &paths, const QString &sc
         if (!path.isEmpty()) body.append(QJsonObject{{"deletePath", path}});
     }
     postScopedOperation("/file/delete", "delete", body, scopeType, scopeId);
+}
+
+void HttpHandler::previewScoped(QObject *preview, const QString &serverFilePath, const QString &name,
+                                qint64 bytes, const QString &scopeType, const QString &scopeId)
+{
+    auto *session = qobject_cast<FilePreviewSession *>(preview);
+    if (!session) return;
+    const auto kind = FilePreviewSession::kindForName(name);
+    if (kind == FilePreviewSession::Kind::None || serverFilePath.isEmpty()) {
+        session->fail(tr("此文件不支持预览。"));
+        return;
+    }
+    if (bytes > FilePreviewSession::sourceLimit(kind)) {
+        session->fail(tr("文件超过预览大小限制，请下载后打开。"));
+        return;
+    }
+    QUrl url(m_baseUrl + (kind == FilePreviewSession::Kind::Office ? "/file/previewpdf" : "/file/downloadfile"));
+    url.setQuery(QStringLiteral("filePathS=") + QString::fromLatin1(QUrl::toPercentEncoding(serverFilePath)));
+    QNetworkRequest request(url);
+    applyRequestDefaults(request);
+    applyStorageScope(request, scopeType, scopeId);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
+    session->start(manager->get(request), kind, name);
 }
 
 void HttpHandler::downloadScoped(const QString &serverFilePath, const QString &saveDirectory,
