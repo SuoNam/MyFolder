@@ -227,7 +227,7 @@
           <span class="section-index">03 / IDENTITY</span>
           <p class="kicker">登录简单，安全设计不简单</p>
           <h2>账号、安全与设备身份，<br />从一开始就一起设计。</h2>
-          <p>支持 Nyauth、Google 与 GitHub OAuth。v1.1.1 引入 state、PKCE、OIDC nonce、邮箱验证码二次认证，以及可撤销的 Access / Refresh Token 会话。</p>
+          <p>支持 Nyauth、Google 与 GitHub OAuth 登录。敏感操作需要邮箱验证码确认，你也可以随时撤销设备的登录会话。</p>
           <div class="provider-row">
             <span class="provider provider-nyauth">N</span>
             <span class="provider provider-google" title="Google">
@@ -254,7 +254,7 @@
             <span class="section-index">04 / GET MYFOLDER</span>
             <p class="kicker">桌面客户端与 Web 控制台</p>
             <h2>让下一次文件传输，<br />少一步绕路。</h2>
-            <p>下载 Windows 或 Linux 客户端，在设备间直接传输文件。也可以在浏览器中打开 Web 控制台，管理文件、设备和群组。</p>
+            <p>最新稳定版 {{ desktopDownloadVersion }} 支持在客户端预览文件、检查更新。你也可以直接打开 Web 控制台，管理文件、设备和群组。</p>
           </div>
 
           <div class="download-cards">
@@ -352,6 +352,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from './components/AppIcon.vue'
+import { version as releaseVersion } from '../package.json'
 
 const menuOpen = ref(false)
 const isScrolled = ref(false)
@@ -365,7 +366,7 @@ const activeRouteIndex = ref(0)
 const activePageIndex = ref(0)
 const transferProgress = ref(18)
 const currentYear = new Date().getFullYear()
-const desktopDownloadVersion = 'v1.1.2'
+const desktopDownloadVersion = `v${releaseVersion}`
 const desktopDownloadRoot = `https://github.com/SuoNam/MyFolder/releases/download/${desktopDownloadVersion}`
 const windowsDownloadUrl = `${desktopDownloadRoot}/MyFolder-${desktopDownloadVersion}-Windows-x64-Setup.exe`
 const linuxDownloadUrl = `${desktopDownloadRoot}/myfolder-client_${desktopDownloadVersion.slice(1)}_amd64.deb`

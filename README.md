@@ -25,7 +25,7 @@
 
 ## v1.1.2 稳定版功能概览
 
-v1.1.2 新增桌面自动更新、客户端文件预览和移动端 Web 布局。Web 的 Word 和 PowerPoint 使用统一的 PDF 预览，文件下载不再受 30 秒总时限限制。详见 [v1.1.2 发布说明与安装包](https://github.com/SuoNam/MyFolder/releases/tag/v1.1.2)。
+v1.1.2 新增桌面自动更新、客户端文件预览和移动端 Web 布局。Web 端通过 LibreOffice 将 Word 和 PowerPoint 文档转为 PDF 预览，下载时保留原文件。文件和文件夹下载已取消前端的 30 秒总时限。详见 [v1.1.2 发布说明与安装包](https://github.com/SuoNam/MyFolder/releases/tag/v1.1.2)。
 
 | 系统 | 稳定版下载 |
 |---|---|
@@ -134,7 +134,7 @@ v1.1.1 对账号体系进行了完整升级，包含：
 
 ### Desktop Client
 
-客户端源码位于 [`client` 分支](https://github.com/SuoNam/MyFolder/tree/client)：
+当前稳定版客户端源码见 [v1.1.2 / Client / MyFolder](https://github.com/SuoNam/MyFolder/tree/v1.1.2/Client/MyFolder)：
 
 - C++17
 - Qt 6.8+
@@ -229,7 +229,7 @@ Server 使用 Flyway 管理数据库结构。v1.1.1 包含账号认证、用户�
 
 ## Web 部署
 
-`web/` 可以直接部署到 Nginx、对象存储静态网站或其他静态托管平台。由于它是单页应用，Web Server 需要把未知前端路由回退到 `index.html`。
+请使用 [v1.1.2 的 Web 源码](https://github.com/SuoNam/MyFolder/tree/v1.1.2/web)，在 `web/` 下依次执行 `npm ci` 和 `npm run build`，将生成的 `dist/` 内容部署到 Nginx 或其他静态托管平台。不要将 `main` 下的历史快照当成新版构建。由于它是单页应用，Web Server 需要把未知前端路由回退到 `index.html`。
 
 Nginx 示例：
 
