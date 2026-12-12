@@ -122,6 +122,7 @@ if(WIN32)
         shell_extension.cpp
         shell_extension.def
     )
+    target_compile_definitions(MyFolderShellExtension PRIVATE NOMINMAX)
     target_link_libraries(MyFolderShellExtension PRIVATE Ole32 Shell32 Shlwapi Advapi32)
     if(MINGW)
         target_link_options(MyFolderShellExtension PRIVATE -static-libgcc -static-libstdc++)
