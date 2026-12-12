@@ -1,12 +1,13 @@
-"""Playwright regression with intercepted APIs, no production data or credentials."""
+"""Browser must receive the attachment before the test server releases its tail."""
 import argparse
+import secrets
 import time
 from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
-from urllib.parse import urlsplit
+from threading import Event, Thread
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -38,6 +39,46 @@ def preview_url(url, dist_dir):
             thread.join()
 
 
+@contextmanager
+def slow_content(tickets, gate, delay):
+    delayed_once = Event()
+
+    class ContentHandler(SimpleHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == '/file/download-content'
+            form = parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())
+            assert list(form) == ['ticket'] and 'Authorization' not in self.headers
+            filename = tickets.pop(form['ticket'][0])
+            first = b'a' * 65536
+            tail = b'last byte'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+            self.send_header('Content-Length', str(len(first) + len(tail)))
+            self.end_headers()
+            self.wfile.write(first)
+            self.wfile.flush()
+            if not gate.wait(timeout=12):
+                return
+            if delay and filename == 'large-file.bin' and not delayed_once.is_set():
+                delayed_once.set()
+                time.sleep(delay)
+            self.wfile.write(tail)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), ContentHandler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}/file/download-content'
+        finally:
+            gate.set()
+            server.shutdown()
+            thread.join()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--url', default='http://127.0.0.1:4179')
@@ -45,20 +86,45 @@ def main():
     parser.add_argument('--chrome', default=r'C:\Users\Lenovo\AppData\Local\ms-playwright\chromium-1208\chrome-win64\chrome.exe')
     parser.add_argument('--delay-seconds', type=float, default=0)
     args = parser.parse_args()
-    files = {'/file/downloadfile': 'large-file.bin', '/directory/downloaddirectory': 'folder.zip'}
+    files = {LONG_NAME: 'large-file.bin', '共享资料': 'folder.zip'}
+    tickets = {}
+    gate = Event()
+    received = []
+    reject = False
 
     def fixture(route):
-        endpoint = urlsplit(route.request.url).path
-        if endpoint not in files:
+        request = route.request
+        endpoint = urlsplit(request.url).path
+        assert endpoint not in ('/file/downloadfile', '/directory/downloaddirectory'), 'Unexpected legacy blob download'
+        if endpoint == '/file/download-content':
+            assert request.method == 'POST' and request.is_navigation_request()
+            assert not urlsplit(request.url).query
+            headers = request.all_headers()
+            assert 'authorization' not in headers and 'x-storage-scope' not in headers
+            assert headers['content-type'].startswith('application/x-www-form-urlencoded')
+            form = parse_qs(request.post_data)
+            assert list(form) == ['ticket'] and form['ticket'][0] in tickets
+            # Preserve the native POST and stream real bytes instead of fulfilling
+            # a buffered response in Playwright. No traffic goes to production.
+            route.fulfill(status=307, headers={'Location': content_url})
+            return
+        if endpoint != '/file/download-ticket':
             return api_fixture(route)
-        assert route.request.all_headers().get('authorization') == 'fixture-jwt'
-        if endpoint == '/file/downloadfile' and args.delay_seconds:
-            time.sleep(args.delay_seconds)
-        route.fulfill(body=b'download fixture', content_type='application/octet-stream',
-                      headers={'Content-Disposition': f'attachment; filename="{files[endpoint]}"',
-                               'Access-Control-Expose-Headers': 'Content-Disposition'})
+        assert request.method == 'POST'
+        assert request.all_headers().get('authorization') == 'fixture-jwt'
+        assert request.all_headers().get('x-storage-scope') == 'PRIVATE'
+        if reject:
+            route.fulfill(status=403, json={'code': 'FORBIDDEN', 'message': '没有权限下载此文件。'})
+            return
+        data = request.post_data_json
+        name = data['path']
+        assert data == {'path': name, 'directory': name == '共享资料'}
+        ticket = secrets.token_urlsafe(32)
+        tickets[ticket] = files[name]
+        received.append(name)
+        route.fulfill(json={'ticket': ticket})
 
-    with preview_url(args.url, args.dist_dir) as url, sync_playwright() as pw:
+    with preview_url(args.url, args.dist_dir) as url, slow_content(tickets, gate, args.delay_seconds) as content_url, sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=args.chrome, headless=True)
         context = browser.new_context(accept_downloads=True, locale='zh-CN')
         context.route('https://api.myfolder.com.cn/**', fixture)
@@ -82,17 +148,42 @@ def main():
         page = context.new_page()
         page.goto(url + '/files')
         expect(page.get_by_text(LONG_NAME, exact=True)).to_be_visible()
-        for filename, endpoint in [(LONG_NAME, '/file/downloadfile'), ('共享资料', '/directory/downloaddirectory')]:
+        for filename, expected in files.items():
+            gate.clear()
             row = page.get_by_text(filename, exact=True).locator('xpath=ancestor::tr[1]')
-            with page.expect_download(timeout=int(max(10, args.delay_seconds + 10) * 1000)) as event:
+            started = time.monotonic()
+            with page.expect_download(timeout=8_000) as event:
                 row.get_by_role('button', name='下载').click()
-            assert event.value.suggested_filename == files[endpoint]
+            assert event.value.suggested_filename == expected
+            assert not gate.is_set() and not tickets
+            print(f'{expected}: download event after {time.monotonic() - started:.2f}s, tail still held', flush=True)
+            gate.set()
             assert event.value.failure() is None
+            assert event.value.path().read_bytes() == b'a' * 65536 + b'last byte'
+        assert received == list(files)
         observed = page.evaluate('window.requestTimeouts')
         assert observed['/file/getfilelist'] == 30_000, observed
-        assert all(observed[endpoint] == 0 for endpoint in files), observed
+        assert observed['/file/download-ticket'] == 30_000, observed
+        assert '/file/download-content' not in observed, observed
+
+        # Two targets must never overwrite each other's pending navigation.
+        batch = []
+        page.on('download', lambda item: batch.append(item))
+        for name in files:
+            page.get_by_role('checkbox', name=f'选择 {name}', exact=True).check()
+        page.get_by_role('button', name='下载', exact=True).click()
+        deadline = time.monotonic() + 8
+        while len(batch) < 2 and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert sorted(item.suggested_filename for item in batch) == sorted(files.values())
+        assert all(item.path().read_bytes().endswith(b'last byte') for item in batch)
+        assert not tickets and page.url == url + '/files'
+        reject = True
+        page.get_by_text(LONG_NAME, exact=True).locator('xpath=ancestor::tr[1]').get_by_role('button', name='下载').click()
+        expect(page.get_by_text('没有权限下载此文件。', exact=True)).to_be_visible()
+        assert len(batch) == 2 and not tickets
         browser.close()
-    print(f'PASS: both downloads timeout=0, list timeout=30000, delayed file={args.delay_seconds:g}s', flush=True)
+    print(f'PASS: native downloads started before EOF, delayed file={args.delay_seconds:g}s', flush=True)
 
 
 if __name__ == '__main__':

@@ -83,7 +83,7 @@ onMounted(() => { dialog.value?.showModal(); void load() })
     <header class="preview-header">
       <span class="preview-mark"><Icon :name="format.kind === 'image' ? 'image' : 'file'" /></span>
       <div class="preview-name"><p class="eyebrow">{{ title }}</p><h2 id="file-preview-title">{{ item.name }}</h2></div>
-      <button class="btn btn-sm" type="button" :disabled="downloading" @click="emit('download')"><Icon name="download" />{{ downloading ? '下载中…' : '下载' }}</button>
+      <button class="btn btn-sm" type="button" :disabled="downloading" @click="emit('download')"><Icon name="download" />{{ downloading ? '准备中…' : '下载' }}</button>
       <button class="btn btn-quiet preview-close" type="button" aria-label="关闭预览" autofocus @click="close"><Icon name="x" /></button>
     </header>
     <p v-if="format.kind === 'office' && state === 'ready'" class="preview-layout-note">静态预览，动画、音视频和部分排版可能与原件不同。</p>
@@ -93,8 +93,8 @@ onMounted(() => { dialog.value?.showModal(); void load() })
       <button class="btn btn-sm" type="button" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
       <button class="btn btn-sm" type="button" :disabled="zoom >= 3" @click="zoom = Math.min(3, zoom + .25)">放大</button>
     </div>
+    <p v-if="downloadError" class="preview-state" role="alert">{{ downloadError }}</p>
     <div v-if="!pdf || state !== 'ready'" class="preview-body">
-      <p v-if="downloadError && state === 'ready'" class="preview-state" role="alert">{{ downloadError }}</p>
       <p v-if="state === 'loading'" class="preview-state" role="status">{{ format.kind === 'office' ? '正在生成预览…' : '正在读取文件…' }}</p>
       <p v-if="state === 'error'" class="preview-state" role="alert">{{ error }}</p>
       <img v-if="imageUrl && state !== 'error'" v-show="state === 'ready'" class="preview-image"

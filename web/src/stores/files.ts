@@ -4,8 +4,7 @@ import {
   copyPaths,
   createFolder,
   deletePaths,
-  downloadDirectory,
-  downloadFile,
+  requestDownloadTicket,
   listFiles,
   listScopedFiles,
   movePaths,
@@ -15,6 +14,7 @@ import {
   type FileScope,
 } from '@/api'
 import { joinPath } from '@/lib/format'
+import { startBrowserDownload } from '@/lib/browser-download'
 
 export interface Crumb {
   name: string
@@ -35,6 +35,8 @@ export const useFilesStore = defineStore('files', () => {
   const error = ref('')
   const loadedOnce = ref(false)
   const busyPath = ref('') // path currently being deleted/downloaded
+  const downloadNotice = ref('')
+  const preparingDownload = ref(false)
   const selection = ref<Set<string>>(new Set())
   const scopeType = ref<'PRIVATE' | 'GROUP'>('PRIVATE')
   const scopeId = ref('')
@@ -280,37 +282,39 @@ export const useFilesStore = defineStore('files', () => {
     return out.filter((c) => c.path !== cwd.value)
   }
 
-  /**
-   * Download through axios so the Authorization header is attached, then hand
-   * the blob to the browser. A plain <a href> would arrive unauthenticated.
-   *
-   * Directories go through /directory/downloaddirectory and arrive as a ZIP;
-   * files go through /file/downloadfile. Both are streamed by the server.
-   */
-  async function download(entry: FileEntry, scope?: FileScope) {
-    busyPath.value = entry.path
+  async function download(items: FileEntry | FileEntry[], scope: FileScope = { type: scopeType.value, id: scopeId.value }) {
+    const batch = Array.isArray(items) ? items : [items]
+    if (!batch.length || preparingDownload.value) return
+    preparingDownload.value = true
+    error.value = ''
+    downloadNotice.value = ''
+    const current = listing
+    let failed = 0
+    let reason = ''
     try {
-      const { blob, filename } =
-        entry.type === 'Directory'
-          ? await downloadDirectory(entry.path)
-          : await downloadFile(entry.path, undefined, scope)
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download =
-        filename || (entry.type === 'Directory' ? `${entry.name}.zip` : entry.name)
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      // Revoke after the click has been processed.
-      setTimeout(() => URL.revokeObjectURL(url), 10_000)
-      error.value = ''
-      return true
-    } catch (e) {
-      error.value = toApiError(e).message
-      return false
+      for (const [i, entry] of batch.entries()) {
+        busyPath.value = entry.path
+        downloadNotice.value = batch.length === 1 ? '正在准备下载…' : `正在准备下载 ${i + 1}/${batch.length}…`
+        try {
+          const ticket = await requestDownloadTicket(entry, scope)
+          if (current !== listing) return
+          startBrowserDownload(ticket, () => {
+            if (current === listing) error.value = `未能开始下载「${entry.name}」，请重试。`
+          })
+        } catch (e) {
+          if (current !== listing) return
+          failed++
+          reason ||= toApiError(e).message
+        }
+      }
+      downloadNotice.value = failed === batch.length ? '' : batch.length === 1
+        ? '下载请求已提交，请在浏览器下载列表查看进度。'
+        : `已提交 ${batch.length - failed} 项下载。如浏览器提示，请允许下载多个文件。`
+      if (failed) error.value = batch.length === 1 ? reason : `${failed} 项未能下载：${reason}`
     } finally {
       busyPath.value = ''
+      preparingDownload.value = false
+      if (current !== listing) downloadNotice.value = ''
     }
   }
 
@@ -321,6 +325,7 @@ export const useFilesStore = defineStore('files', () => {
     entries.value = []
     loadedOnce.value = false
     error.value = ''
+    downloadNotice.value = ''
     clearSelection()
   }
 
@@ -336,6 +341,8 @@ export const useFilesStore = defineStore('files', () => {
     loading,
     loadedOnce,
     error,
+    downloadNotice,
+    preparingDownload,
     busyPath,
     selection,
     selectedPaths,

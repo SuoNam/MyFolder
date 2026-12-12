@@ -6,7 +6,7 @@ import org.springframework.stereotype.Component;
 @Component
 @ConfigurationProperties(prefix = "updates")
 public class ClientUpdateProperties {
-    private String stableVersion = "1.1.1";
+    private String stableVersion = "1.1.2";
     private String betaVersion = "1.1.2";
     private String minimumSupportedVersion = "1.1.1";
     private String publishedAt = "";

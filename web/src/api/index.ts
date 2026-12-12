@@ -491,39 +491,21 @@ export async function deletePaths(paths: string[]): Promise<DeleteResult[]> {
   return results.map((r) => ({ path: r.data, ok: r.status === 200, message: r.message }))
 }
 
-/** Prefer RFC 5987 filename*, fall back to the quoted form (skip RFC 2047 blobs). */
-function filenameFrom(disposition: string): string {
-  const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
-  if (star) { try { return decodeURIComponent(star[1]) } catch { /* fall through */ } }
-  const plain = /filename="?([^";]+)"?/i.exec(disposition)
-  if (plain && !plain[1].startsWith('=?')) return plain[1]
-  return ''
-}
-
 function fileScopeHeaders(scope: FileScope): Record<string, string> {
   return scope.type === 'GROUP'
     ? { 'X-Storage-Scope': 'GROUP', 'X-Storage-Scope-Id': scope.id }
     : { 'X-Storage-Scope': 'PRIVATE' }
 }
 
-/** Authenticated download. Blob-based so the JWT header can be attached. */
-export async function downloadFile(
-  filePath: string,
-  onProgress?: (loaded: number, total: number) => void,
-  scope?: FileScope,
-): Promise<{ blob: Blob; filename: string }> {
-  const res = await http.get<Blob>('/file/downloadfile', {
-    params: { filePathS: filePath },
-    headers: scope ? fileScopeHeaders(scope) : undefined,
-    timeout: 0, // An active large download can take longer than an ordinary API call.
-    responseType: 'blob',
-    onDownloadProgress: (e) => onProgress?.(e.loaded, e.total ?? 0),
-  })
-  const disposition = String(res.headers['content-disposition'] ?? '')
-  return {
-    blob: res.data,
-    filename: filenameFrom(disposition) || filePath.split('/').pop() || 'download',
+/** Authorize only the requested item. The actual download is a browser navigation, not an XHR. */
+export async function requestDownloadTicket(entry: FileEntry, scope: FileScope): Promise<string> {
+  const { data } = await http.post<{ ticket: string }>('/file/download-ticket',
+    { path: entry.path, directory: entry.type === 'Directory' },
+    { headers: fileScopeHeaders(scope) })
+  if (typeof data?.ticket !== 'string' || !/^[\w-]{43}$/.test(data.ticket)) {
+    throw new ApiError('INVALID_DOWNLOAD_TICKET', '无法获取下载凭证，请重试。')
   }
+  return data.ticket
 }
 
 /** Read only a bounded preview through the same authenticated download route. */
@@ -583,40 +565,6 @@ export async function readFilePreview(filePath: string, scope: FileScope, limit:
     offset += chunk.byteLength
   }
   return data
-}
-
-/**
- * GET /directory/downloaddirectory?directoryPathS=… — the folder as a ZIP.
- *
- * Verified against the deployed server: returns a real ZIP stream (PK magic),
- * `Content-Disposition: attachment; filename="<name>.zip"`, and the response
- * does expose Content-Disposition via Access-Control-Expose-Headers.
- *
- * The name is percent-encoded with Java's URLEncoder rather than RFC 5987, so
- * spaces arrive as '+' and non-ASCII as %XX. Decode it here; fall back to the
- * path's last segment if anything about the header looks wrong.
- */
-export async function downloadDirectory(
-  directoryPath: string,
-  onProgress?: (loaded: number, total: number) => void,
-): Promise<{ blob: Blob; filename: string }> {
-  const res = await http.get<Blob>('/directory/downloaddirectory', {
-    params: { directoryPathS: directoryPath },
-    timeout: 0,
-    responseType: 'blob',
-    onDownloadProgress: (e) => onProgress?.(e.loaded, e.total ?? 0),
-  })
-  const raw = filenameFrom(String(res.headers['content-disposition'] ?? ''))
-  let name = ''
-  if (raw) {
-    try {
-      name = decodeURIComponent(raw.replace(/\+/g, ' '))
-    } catch {
-      name = raw
-    }
-  }
-  const fallback = `${directoryPath.split('/').filter(Boolean).pop() || 'files'}.zip`
-  return { blob: res.data, filename: name || fallback }
 }
 
 // ---------------------------------------------------------------------------

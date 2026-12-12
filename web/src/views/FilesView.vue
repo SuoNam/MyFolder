@@ -97,13 +97,9 @@ async function doDelete() {
   confirmDelete.value = false
 }
 
-async function downloadSelected() {
-  // Sequential: parallel blob downloads trip the browser's popup heuristics.
-  // Directories are included — they come back as a ZIP.
-  for (const path of files.selectedPaths) {
-    const entry = files.entries.find((e) => e.path === path)
-    if (entry) await files.download(entry)
-  }
+function downloadSelected() {
+  const selected = files.entries.filter(entry => files.selection.has(entry.path))
+  void files.download(selected)
 }
 
 function startRename(entry: FileEntry) {
@@ -229,6 +225,7 @@ watch(() => route.fullPath, openRoute)
     </div>
 
     <NoticeBanner :message="files.error" tone="error" @dismiss="files.error = ''" />
+    <NoticeBanner :message="files.downloadNotice" @dismiss="files.downloadNotice = ''" />
 
     <div class="card">
       <div class="card-head">
@@ -242,7 +239,7 @@ watch(() => route.fullPath, openRoute)
         <div class="spacer" />
         <template v-if="files.hasSelection">
           <span class="mono sub" style="margin-right: 8px">已选 {{ files.selection.size }} 项</span>
-          <button class="btn btn-sm" @click="downloadSelected"><Icon name="download" />下载</button>
+          <button class="btn btn-sm" :disabled="files.preparingDownload" @click="downloadSelected"><Icon name="download" />下载</button>
           <button class="btn btn-sm" @click="openTransfer('move')"><Icon name="transfer" />移动</button>
           <button class="btn btn-sm" @click="openTransfer('copy')"><Icon name="plus" />复制</button>
           <button class="btn btn-sm btn-danger" @click="confirmDelete = true">
@@ -350,7 +347,7 @@ watch(() => route.fullPath, openRoute)
               <!-- Directories download as a ZIP, so every row gets this. -->
               <button
                 class="btn btn-sm btn-quiet"
-                :disabled="files.busyPath === f.path"
+                :disabled="files.preparingDownload || files.busyPath === f.path"
                 :aria-label="f.type === 'Directory' ? `打包下载 ${f.name}` : `下载 ${f.name}`"
                 @click="files.download(f)"
               >
@@ -377,7 +374,7 @@ watch(() => route.fullPath, openRoute)
   </div>
 
   <FilePreview v-if="preview" :item="preview.item" :scope="preview.scope"
-    :downloading="files.busyPath === preview.item.path" :download-error="files.error"
+    :downloading="files.preparingDownload" :download-error="files.error"
     @close="preview = null" @download="files.download(preview.item, preview.scope)" />
 
   <!-- Delete confirmation: irreversible, so it is never a one-click action. -->

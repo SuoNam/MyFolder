@@ -1,7 +1,8 @@
 """Browser regression for v1.1.2 cloud previews. No production requests."""
 import argparse
 import io
-from urllib.parse import parse_qs, urlsplit
+import secrets
+from urllib.parse import parse_qs, quote, urlsplit
 from zipfile import ZipFile
 
 from PIL import Image
@@ -82,11 +83,22 @@ def main():
     conversions = []
     external = []
     page_errors = []
+    tickets = {}
 
     def fixture(route):
         request = route.request
         parsed = urlsplit(request.url)
-        if parsed.path not in ['/file/getfilelist', '/file/downloadfile', '/file/previewpdf', '/api/v1/groups']:
+        if parsed.path == '/file/download-content':
+            assert request.method == 'POST' and not parsed.query
+            assert 'authorization' not in request.all_headers()
+            body = parse_qs(request.post_data)
+            assert list(body) == ['ticket']
+            scope, name, data = tickets.pop(body['ticket'][0])
+            requests.append((scope, name))
+            route.fulfill(body=data, content_type='application/octet-stream',
+                          headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(name)})
+            return
+        if parsed.path not in ['/file/getfilelist', '/file/download-ticket', '/file/downloadfile', '/file/previewpdf', '/api/v1/groups']:
             default_fixture(route)
             return
         headers = request.all_headers()
@@ -101,6 +113,14 @@ def main():
         else:
             assert not headers.get('x-storage-scope-id')
         source = group if scope == 'GROUP' else private
+        if parsed.path == '/file/download-ticket':
+            body = request.post_data_json
+            assert request.method == 'POST' and body['directory'] is False
+            name = body['path']
+            ticket = secrets.token_urlsafe(32)
+            tickets[ticket] = (scope, name, source[name])
+            route.fulfill(json={'ticket': ticket})
+            return
         if parsed.path == '/file/getfilelist':
             route.fulfill(json={'status': 200, 'message': 'ok', 'data': [
                 dict(type='File', name=name, path=name, size=len(data) if name != '超限.txt' else 1, lastModified=STAMP)
